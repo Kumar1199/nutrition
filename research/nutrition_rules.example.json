@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "nutrient": "",
+      "applicable_product_category": "",
+      "threshold": null,
+      "unit": "",
+      "measurement_basis": "",
+      "classification": "",
+      "source_organization": "",
+      "reference_document": "",
+      "publication_year": null,
+      "reference_url": "",
+      "approval_status": "disabled_unreviewed"
+    }
+  ]
+}
