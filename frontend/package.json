@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "predev": "node scripts/copy-ocr-runtime.mjs",
     "prebuild": "node scripts/copy-ocr-runtime.mjs",
-    "test:browser-ocr": "node scripts/browser-ocr-poc.mjs"
+    "test:browser-ocr": "node scripts/browser-ocr-poc.mjs",
+    "test:public-pages": "node scripts/verify-public-pages.mjs"
   },
   "dependencies": {
     "@paddleocr/paddleocr-js": "0.4.2",

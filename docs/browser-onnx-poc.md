@@ -32,7 +32,7 @@ Browser UI verification confirmed manual correction, retention of the raw OCR pr
 
 ## Deployment status
 
-The build is prepared for GitHub Pages with `GITHUB_PAGES=true` and `GITHUB_REPOSITORY=owner/repository`; the Vercel configuration serves the app at `/`. No public deployment or paid resource has been created. A static deployment can work without the Python backend for local browser inference, but the current proof supports modern Chromium on desktop and an emulated narrow viewport only. Safari/iOS, Firefox, physical mobile performance, low-storage behavior, WebGPU fallback, real public-host cache behavior, and complete production-build inference need separate checks.
+The app is now deployed to [GitHub Pages](https://kumar1199.github.io/nutrition/) from branch `experimental/browser-onnx-ocr` at no hosting cost. The Vercel configuration remains available as an alternative. Public Chromium fixture inference and a cached reload were verified; see [the Pages deployment report](pages-deployment.md). Safari/iOS, Firefox, physical mobile performance, low-storage behavior and WebGPU fallback remain unverified.
 
 ## Official technical references
 

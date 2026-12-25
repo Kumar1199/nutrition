@@ -2,7 +2,7 @@
 
 LabelLens is a React + TypeScript food-label research prototype backed by FastAPI and genuine PaddleOCR 3.x inference using the PP-OCRv5 mobile detector and recognizer. Nutritional parsing is heuristic and every extracted value requires review. No classification threshold is enabled.
 
-An experimental browser-only ONNX inference path is being evaluated on branch `experimental/browser-onnx-ocr`. It uses the official PaddleOCR.js SDK and keeps images on the device, while the Python backend remains the dissertation reference pipeline. See [the browser POC report](docs/browser-onnx-poc.md) for results and limitations.
+The browser-based consumer prototype is deployed at [kumar1199.github.io/nutrition](https://kumar1199.github.io/nutrition/). It uses genuine PP-OCRv5 mobile ONNX inference on the device; the Python backend remains the dissertation reference pipeline. Deployment and public-site checks are recorded in [the Pages deployment report](docs/pages-deployment.md), and browser OCR comparison limits remain in [the POC report](docs/browser-onnx-poc.md).
 
 ## Architecture
 
