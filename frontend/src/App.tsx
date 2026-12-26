@@ -1,62 +1,420 @@
-import { useEffect, useRef, useState } from 'react';
-import { Activity, Archive, ArrowDownToLine, BarChart3, BookOpen, Check, ChevronRight, CircleHelp, Clock3, FileImage, FlaskConical, Leaf, LoaderCircle, Menu, RotateCcw, ScanLine, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
-import type { Analysis, Field, OCRLine, Product } from './types';
-import { analyze, health } from './services/api';
-import { deleteProduct, listProducts, replaceProducts, saveProduct } from './services/store';
-import { evaluateProducts, evaluationCSV } from './services/evaluation';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { ArrowDownToLine, ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, FileImage, FlaskConical, Leaf, LoaderCircle, ScanLine, ShieldCheck, Trash2, Upload, X, BookOpen, Info, LockKeyhole, Plus } from 'lucide-react';
+import type { Analysis, Field, Product } from './types';
+import { analyze } from './services/api';
+import { deleteProduct, listProducts, saveProduct } from './services/store';
+import ResearchWorkspace from './ResearchWorkspace';
+import { LanguageProvider, nutrientLabel, translatedWarning, useLanguage } from './i18n';
+import './consumer.css';
 
-type Page = 'Home'|'Scan label'|'Compare'|'Research dataset'|'Evaluation'|'Methodology'|'About & references'|'Usability feedback';
-const nav: {name:Page; icon:typeof Leaf}[] = [{name:'Home',icon:Leaf},{name:'Scan label',icon:ScanLine},{name:'Compare',icon:BarChart3},{name:'Research dataset',icon:Archive},{name:'Evaluation',icon:Activity},{name:'Methodology',icon:BookOpen},{name:'About & references',icon:CircleHelp},{name:'Usability feedback',icon:ShieldCheck}];
-const categories=['Biscuits and cookies','Breakfast cereals','Packaged snacks','Instant noodles','Beverages','Dairy products'];
-const pretty=(s:string)=>s.replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
-const basisLabel=(s:string)=>s==='per_100_g'?'Per 100 g':s==='per_100_ml'?'Per 100 ml':s==='per_serving'?'Per serving':s==='per_package'?'Per package':s==='rda_percent'?'RDA %':'Verify basis';
-function download(name:string, data:string, type='text/plain') { const url=URL.createObjectURL(new Blob([data],{type})); const a=document.createElement('a'); a.href=url; a.download=name; a.click(); URL.revokeObjectURL(url); }
-function csv(products:Product[]) { const rows=[['id','name','category','nutrient','corrected_value','unit','basis','status','ocr_prediction_value','ocr_prediction_unit','ocr_prediction_basis','ocr_source_text','ocr_confidence','review_required','ocr_review_required'],...products.flatMap(p=>p.fields.map((f,i)=>{const prediction=p.predictions?.[i];return [p.id,p.name,p.category,f.nutrient,f.value,f.unit,f.basis,f.status,prediction?.value,prediction?.unit,prediction?.basis,prediction?.source_text,prediction?.confidence,f.review_required??false,prediction?.review_required??false];}))]; return rows.map(r=>r.map(v=>`"${String(v??'').replaceAll('"','""')}"`).join(',')).join('\r\n'); }
-function groupOcrLines(lines:OCRLine[]) {
- const located=lines.map((line,index)=>{const xs=line.box.map(point=>Number(point[0]));const ys=line.box.map(point=>Number(point[1]));return {line,index,x:xs.length?Math.min(...xs):index,y:ys.length?(Math.min(...ys)+Math.max(...ys))/2:index*20,height:ys.length?Math.max(12,Math.max(...ys)-Math.min(...ys)):18};}).sort((a,b)=>a.y-b.y||a.x-b.x);
- const rows:Array<typeof located>=[];
- for(const item of located){const row=rows.at(-1);const center=row?row.reduce((sum,cell)=>sum+cell.y,0)/row.length:0;const tolerance=Math.max(9,Math.min(24,item.height*.75));if(row&&Math.abs(item.y-center)<=tolerance)row.push(item);else rows.push([item]);}
- return rows.map(row=>row.sort((a,b)=>a.x-b.x));
+type ConsumerPage = 'home' | 'scan' | 'results' | 'history' | 'how' | 'about' | 'privacy' | 'help';
+type Progress = { kind: 'preparing' | 'initializing' | 'model'; cached?: boolean; model?: string; loaded?: number; total?: number };
+const roundMB = (bytes?: number) => ((bytes ?? 0) / 1048576).toFixed(1);
+const formatNutrient = (nutrient: string) => nutrient.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
+const uniqueRecords = (products: Product[]) => [...new Map(products.map(product => [product.id, product])).values()];
+
+function download(name: string, data: string, type: string) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-export default function App(){
- const [page,setPage]=useState<Page>('Home'); const [mobile,setMobile]=useState(false); const [items,setItems]=useState<Product[]>([]); const [status,setStatus]=useState<'checking'|'ready'|'warming'|'offline'>('checking'); const [analysis,setAnalysis]=useState<Analysis|null>(null); const [files,setFiles]=useState<File[]>([]); const [busy,setBusy]=useState(false); const [modelProgress,setModelProgress]=useState(''); const [error,setError]=useState(''); const [drag,setDrag]=useState(false); const [category,setCategory]=useState(categories[0]); const [name,setName]=useState(''); const [feedbackOn,setFeedbackOn]=useState(false); const input=useRef<HTMLInputElement>(null);
- useEffect(()=>{void listProducts().then(setItems);let stopped=false;const check=async()=>{const v=await health();if(stopped)return;setStatus(!v.reachable?'offline':v.ready?'ready':'warming');if(v.ready)window.clearInterval(timer);};const timer=window.setInterval(()=>void check(),10000);void check();return()=>{stopped=true;window.clearInterval(timer);};},[]);
- const evaluation=evaluateProducts(items);
- const browserWarning=import.meta.env.VITE_OCR_ENGINE!=='server'&&(!('Worker'in window)||!('OffscreenCanvas'in window)||!('WebAssembly'in window));
- const addFiles=(incoming:FileList|File[])=>{const allowed=['image/jpeg','image/png','image/webp'];const next=Array.from(incoming).filter(f=>allowed.includes(f.type)&&f.size<=10*1024*1024);if(next.length!==incoming.length)setError('Some files were skipped. Use JPG, PNG or WebP files up to 10 MB.');setFiles(prev=>[...prev,...next].slice(0,4));setAnalysis(null);};
- const run=async()=>{if(!files.length)return;setBusy(true);setError('');setModelProgress('Preparing local OCR engine…');try{const all:Analysis[]=[];for(const file of files)all.push(await analyze(file,p=>setModelProgress(p.model==='initializing'?'Initializing PaddleOCR…':`${p.cached?'Using cached':'Downloading'} ${p.model.includes('_det_')?'text detector':'text recognizer'} · ${(p.loaded/1048576).toFixed(1)} / ${(p.total/1048576).toFixed(1)} MB`)));setModelProgress('');setAnalysis({...all[0],lines:all.flatMap(a=>a.lines),fields:all.flatMap(a=>a.fields),predictions:all.flatMap(a=>a.predictions??a.fields).map(f=>({...f})),warnings:[...new Set(all.flatMap(a=>a.warnings))],processing_ms:all.reduce((n,a)=>n+a.processing_ms,0),image_name:files.map(f=>f.name).join(', ')});setPage('Scan label');}catch(e){setModelProgress('');setError(e instanceof Error?e.message:'Analysis failed. Please retry.');}finally{setBusy(false);}};
- const updateField=(idx:number,key:keyof Field,value:string)=>{if(!analysis)return;const fields=analysis.fields.map((f,i)=>i===idx?{...f,[key]:key==='value'?Number(value):value,status:'user_corrected' as const,review_required:false}:f);setAnalysis({...analysis,fields});};
- const store=async()=>{if(!analysis)return;const product:Product={id:crypto.randomUUID(),name:name.trim()||files[0]?.name.replace(/\.[^.]+$/,'')||'Research product',category,createdAt:new Date().toISOString(),basis:analysis.fields[0]?.basis||'not_detected',fields:analysis.fields,imageName:analysis.image_name,predictions:(analysis.predictions??analysis.fields).map(f=>({...f})),servingSizeValue:analysis.metadata?.serving_size_value??undefined,servingSizeUnit:analysis.metadata?.serving_size_unit??undefined,processingMs:analysis.processing_ms};await saveProduct(product);setItems(await listProducts());setName('');setAnalysis(null);setFiles([]);setPage('Research dataset');};
- const updateProduct=async(p:Product,patch:Partial<Product>)=>{await saveProduct({...p,...patch});setItems(await listProducts());};
- const importData=async(file?:File)=>{if(!file)return;try{const parsed=JSON.parse(await file.text()) as Product[];if(Array.isArray(parsed)){await replaceProducts(parsed);setItems(parsed);}}catch{setError('Could not read that backup JSON.');}};
- const exportBackup=()=>download('labellens-research-backup.json',JSON.stringify(items,null,2),'application/json');
- const title=page==='Home'?'Make sense of the label.':page;
- return <div className="app-shell"><aside className={`sidebar ${mobile?'open':''}`}><div className="brand"><span className="brand-mark"><Leaf size={19}/></span><span>Label<span className="brand-light">Lens</span><small>RESEARCH EDITION</small></span><button className="close-nav" onClick={()=>setMobile(false)} aria-label="Close navigation"><X/></button></div><div className="side-label">WORKSPACE</div><nav>{nav.map(({name:n,icon:Icon})=><button key={n} className={`nav-item ${page===n?'active':''}`} onClick={()=>{setPage(n);setMobile(false);setError('');}}><Icon size={18}/><span>{n}</span>{n==='Research dataset'&&items.length>0&&<b>{items.length}</b>}</button>)}</nav><div className="side-bottom"><div className="status"><i className={status==='ready'?'online':''}/><span><strong>{status==='ready'?'OCR engine ready':status==='warming'?'OCR model warming':status==='checking'?'Checking OCR service':'OCR service unavailable'}</strong><small>{import.meta.env.VITE_OCR_ENGINE!=='server'?(status==='ready'?'On-device PaddleOCR ONNX':status==='warming'?'First scan loads model weights':status==='checking'?'Checking browser OCR':'Browser OCR unavailable'):(status==='ready'?'PaddleOCR CPU':status==='warming'?'First scan may need to load model weights':status==='checking'?'Checking backend readiness':'Check API URL or wait for service wake-up')}</small></span></div><div className="side-credit">M.Sc. dissertation prototype<br/>Food label interpretation tool</div></div></aside>
- <main className="main-area"><header className="topbar"><button className="mobile-menu" onClick={()=>setMobile(!mobile)} aria-label="Toggle navigation"><Menu/></button><div className="breadcrumb">Workspace <ChevronRight size={13}/><b>{page}</b></div><div className="top-actions"><span className="privacy-pill"><ShieldCheck size={14}/> Local research storage</span><span className="avatar">FL</span></div></header><div className="page-wrap"><div className="page-heading"><div><div className="eyebrow">FOOD LABEL ANALYZER <span>•</span> RESEARCH PROTOTYPE</div><h1>{title}</h1><p>{page==='Home'?'A transparent way to read nutrition information on packaged foods.':'Tools for label analysis, dataset curation and research evaluation.'}</p></div>{page==='Home'&&<button className="button primary" onClick={()=>setPage('Scan label')}><ScanLine size={16}/> Scan a label <ChevronRight size={16}/></button>}</div>
- {error&&<div className="alert error"><X size={17}/><span>{error}</span>{files.length>0&&<button className="button secondary" disabled={busy} onClick={()=>void run()}>Retry OCR</button>}<button onClick={()=>setError('')} aria-label="Dismiss"><X size={16}/></button></div>}
- {browserWarning&&<div className="alert error">This browser is missing a required WebAssembly, Web Worker or OffscreenCanvas feature for local OCR. Try an up-to-date browser.</div>}
- {page==='Home'&&<><div className="notice-card"><CircleHelp size={18}/><div><b>Research prototype — verify every result</b><p>Check extracted values against the original package. Scientific nutritional classifications require approved criteria. Allergen text may be missed; no detection does not establish absence. This tool does not provide medical advice.</p></div></div><div className="hero-card"><div className="hero-copy"><div className="hero-badge"><FlaskConical size={15}/> SCIENTIFICALLY TRANSPARENT</div><h2>Understand what’s<br/>inside the package.</h2><p>Extract label text with PaddleOCR, review each value, and keep the evidence close to the result.</p><button className="button white" onClick={()=>setPage('Scan label')}><Upload size={16}/> Start with a photo <ChevronRight size={16}/></button></div><div className="hero-visual"><div className="scan-box"><div className="scan-label"><div className="pack-brand"><Leaf size={15}/> DAILY GOOD</div><b>OAT & HONEY<br/>CRUNCH</b><small>WHOLE GRAIN CEREAL</small><div className="pack-rule"/><div className="pack-nutrients"><span>Nutrition facts</span><i>Energy <b>420 kcal</b></i><i>Protein <b>11.2 g</b></i><i>Fibre <b>8.4 g</b></i></div></div><div className="scan-line"/><div className="scan-tag"><Check size={14}/> LABEL TEXT READY</div></div></div><div className="hero-note">Illustrative packaging graphic · no sample nutrition data is stored or analyzed</div></div>
- <div className="section-head"><div><h2>Your research workspace</h2><p>Private, browser-based tools to support your dissertation workflow.</p></div><span className="subtle">UPDATED JUST NOW</span></div><div className="dashboard-grid"><button className="feature-card" onClick={()=>setPage('Scan label')}><div className="feature-icon green"><ScanLine/></div><div className="feature-text"><h3>Scan a food label</h3><p>Upload one or more package photos to extract label text and review nutrient values.</p><span>Open scanner <ChevronRight size={14}/></span></div><div className="card-arrow"><ChevronRight/></div></button><button className="feature-card" onClick={()=>setPage('Research dataset')}><div className="feature-icon blue"><Archive/></div><div className="feature-text"><h3>Research dataset</h3><p>Curate ground truth and OCR predictions locally in your browser.</p><span>{items.length} products recorded <ChevronRight size={14}/></span></div><div className="card-arrow"><ChevronRight/></div></button><button className="feature-card" onClick={()=>setPage('Evaluation')}><div className="feature-icon purple"><Activity/></div><div className="feature-text"><h3>Model evaluation</h3><p>Review extraction accuracy using verified ground-truth values.</p><span>Explore metrics <ChevronRight size={14}/></span></div><div className="card-arrow"><ChevronRight/></div></button><button className="feature-card" onClick={()=>setPage('Methodology')}><div className="feature-icon amber"><BookOpen/></div><div className="feature-text"><h3>Research methodology</h3><p>See how images, extractions, corrections and metrics are handled.</p><span>Read protocol <ChevronRight size={14}/></span></div><div className="card-arrow"><ChevronRight/></div></button></div><div className="notice-card"><ShieldCheck size={18}/><div><b>Designed for responsible research</b><p>No health scores or medical claims. Unverified values are clearly marked for manual review.</p></div><button onClick={()=>setPage('About & references')}>About this prototype <ChevronRight size={14}/></button></div></>}
- {page==='Scan label'&&<div className="scan-layout"><section className="panel upload-panel"><div className="panel-title"><div><h2>Upload label photos</h2><p>Choose up to four images from the same product.</p></div><span className="step-tag">STEP 01</span></div><div className={`drop-zone ${drag?'dragging':''}`} onDragOver={e=>{e.preventDefault();setDrag(true);}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);addFiles(e.dataTransfer.files);}} onClick={()=>input.current?.click()} role="button" tabIndex={0} onKeyDown={e=>e.key==='Enter'&&input.current?.click()}><input ref={input} type="file" hidden accept="image/jpeg,image/png,image/webp" multiple capture="environment" onChange={e=>{if(e.target.files)addFiles(e.target.files);}}/><div className="upload-icon"><Upload/></div><h3>Drop your label photos here</h3><p>or <span>browse files</span> from your device</p><small>JPG, PNG or WebP · up to 10 MB each · 4 photos maximum</small></div><div className="privacy-note"><ShieldCheck size={16}/><span>Images are processed for this request and are not saved on the server. Research records stay in this browser.</span></div>{files.length>0&&<div className="preview-list">{files.map((f,i)=><div className="preview-item" key={`${f.name}-${i}`}><img src={URL.createObjectURL(f)} alt={`Preview ${f.name}`}/><span><b>{f.name}</b><small>{(f.size/1024/1024).toFixed(2)} MB</small></span><button aria-label={`Remove ${f.name}`} onClick={()=>setFiles(files.filter((_,j)=>j!==i))}><X size={16}/></button></div>)}</div>}<div className="scan-actions"><button className="button primary" disabled={!files.length||busy} onClick={()=>void run()}>{busy?<><LoaderCircle className="spin" size={16}/> Reading label…</>:<><ScanLine size={16}/> Extract text & nutrients</>}</button>{files.length>0&&<button className="button quiet" onClick={()=>{setFiles([]);setAnalysis(null);setError('');}}><RotateCcw size={15}/> Clear</button>}</div>{busy&&<div className="progress-wrap"><div className="progress-bar"/><span>{modelProgress||'Preprocessing image ? genuine PaddleOCR runs on this device'}</span></div>}</section>
- <section className="panel results-panel"><div className="panel-title"><div><h2>Analysis results</h2><p>Review OCR results before using them in research.</p></div><span className="step-tag">STEP 02</span></div>{!analysis?<div className="empty-results"><div className="empty-icon"><FileImage/></div><h3>Your results will appear here</h3><p>Upload a photo of a nutrition label and start the extraction process.</p><div className="result-hint"><ShieldCheck size={16}/> Every detected value can be reviewed and corrected.</div></div>:<><div className="result-meta"><span><Check size={14}/> OCR completed</span><span><Clock3 size={14}/> {(analysis.processing_ms/1000).toFixed(1)} sec</span><span>{analysis.lines.length} text lines</span></div><div className="field-table"><div className="field-row field-header"><span>NUTRIENT</span><span>BASIS</span><span>VALUE</span><span>UNIT</span><span>REVIEW</span></div>{analysis.fields.length?analysis.fields.map((f,i)=><div className="field-row" key={`${f.nutrient}-${i}`}><span className="nutrient-name">{pretty(f.nutrient)}</span><span className="field-basis">{basisLabel(f.basis)}</span><input aria-label={`${pretty(f.nutrient)} value`} type="number" step="any" value={f.value} onChange={e=>updateField(i,'value',e.target.value)}/><input aria-label={`${pretty(f.nutrient)} unit`} value={f.unit} onChange={e=>updateField(i,'unit',e.target.value)}/><span title={f.source_text} className={`source-label ${f.review_required?'needs-review':f.status==='user_corrected'?'edited':''}`}>{f.review_required?'Verify value':f.status==='user_corrected'?'Corrected':'OCR'} · {Math.round(f.confidence*100)}%</span></div>):<div className="no-fields">No nutrient values were detected. Review text below or enter the values in your dataset manually.</div>}</div><div className="warnings">{analysis.warnings.map(w=><div key={w}><CircleHelp size={15}/>{w}</div>)}{analysis.allergens&&<div><ShieldCheck size={15}/>Allergen text: {[...analysis.allergens.contains,...analysis.allergens.may_contain,...analysis.allergens.potential_from_ingredients].join(', ')||'not detected'} ? verify the package</div>}</div><details className="ocr-details"><summary>View OCR evidence as detected rows ({analysis.lines.length} text regions)</summary><div className="ocr-grid">{groupOcrLines(analysis.lines).map((row,i)=><div className="ocr-grid-row" key={i}><b className="ocr-row-number">{String(i+1).padStart(2,"0")}</b>{row.map(({line,index})=><div className="ocr-grid-cell" key={index} title={`OCR confidence ${Math.round(line.confidence*100)}%`}><span>{line.text}</span><small>{Math.round(line.confidence*100)}%</small></div>)}</div>)}</div></details><div className="save-form"><label>Product name<input placeholder="e.g. Plain salted crackers" value={name} onChange={e=>setName(e.target.value)}/></label><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}>{categories.map(c=><option key={c}>{c}</option>)}</select></label><button className="button primary" onClick={()=>void store()}><Archive size={15}/> Save to research dataset</button></div></>}</section></div>}
- {page==='Research dataset'&&<><div className="toolbar"><div><h2>Product records <span className="count-chip">{items.length}</span></h2><p>Stored in this browser only. Export backups regularly.</p></div><div className="toolbar-actions"><button className="button secondary" onClick={()=>download('food-label-dataset.csv',csv(items),'text/csv;charset=utf-8')}><ArrowDownToLine size={15}/> Export CSV</button><button className="button secondary" onClick={exportBackup}><Archive size={15}/> Backup JSON</button><label className="button secondary file-button"><Upload size={15}/> Restore backup<input type="file" accept="application/json" hidden onChange={e=>void importData(e.target.files?.[0])}/></label><button className="button primary" onClick={()=>setPage('Scan label')}><ScanLine size={15}/> Add product</button></div></div><div className="dataset-info"><ShieldCheck size={17}/><span>Local IndexedDB storage · No research records are transmitted to the OCR backend. CSV export is compatible with Excel.</span></div>{items.length?<div className="product-list">{items.map(p=><article className="product-card" key={p.id}><div className="product-top"><div><span className="category-label">{p.category}</span><h3>{p.name}</h3><small>Added {new Date(p.createdAt).toLocaleDateString()} · {p.fields.length} extracted values</small></div><button className="icon-button danger" aria-label={`Delete ${p.name}`} onClick={async()=>{await deleteProduct(p.id);setItems(await listProducts());}}><Trash2 size={16}/></button></div><div className="product-fields">{p.fields.slice(0,8).map((f,i)=><label key={i}><span>{pretty(f.nutrient)}</span><div><input aria-label={`${p.name} ${f.nutrient}`} type="number" step="any" value={f.value} onChange={e=>void updateProduct(p,{fields:p.fields.map((x,j)=>j===i?{...x,value:Number(e.target.value),status:'user_corrected'}:x)})}/><small>{f.unit}</small></div></label>)}</div><div className="ground-row"><b>GROUND TRUTH</b><span>{p.groundTruth?.length?`${p.groundTruth.length} verified fields`:'Not entered'}</span><button onClick={()=>void updateProduct(p,{groundTruth:p.groundTruth??[]})}>{p.groundTruth?.length?'Reset ground truth':'Start verified ground truth'}</button><button onClick={()=>void updateProduct(p,{groundTruth:[...(p.groundTruth??[]),{nutrient:'',value:NaN,unit:'g',basis:p.basis,source_text:'',confidence:1,status:'user_corrected'}]})}>+ Add value</button></div>{p.groundTruth&&<div className="product-fields truth-fields">{p.groundTruth.map((f,i)=><label key={i}><span><input aria-label="Ground truth nutrient name" placeholder="Nutrient name" value={f.nutrient} onChange={e=>void updateProduct(p,{groundTruth:p.groundTruth!.map((x,j)=>j===i?{...x,nutrient:e.target.value}:x)})}/></span><div><input aria-label="Ground truth value" type="number" step="any" value={Number.isFinite(f.value)?f.value:''} onChange={e=>void updateProduct(p,{groundTruth:p.groundTruth!.map((x,j)=>j===i?{...x,value:e.target.value===''?NaN:Number(e.target.value)}:x)})}/><input aria-label="Ground truth unit" className="unit-input" value={f.unit} onChange={e=>void updateProduct(p,{groundTruth:p.groundTruth!.map((x,j)=>j===i?{...x,unit:e.target.value}:x)})}/></div></label>)}</div>}<div className="split-row"><span>Dataset split</span><select value={p.split??'development'} onChange={e=>void updateProduct(p,{split:e.target.value})}><option value="development">Development</option><option value="model-selection">Model selection</option><option value="independent-testing">Independent testing</option></select><span>Original OCR predictions are retained separately from corrections.</span></div></article>)}</div>:<div className="empty-state"><div className="empty-icon"><Archive/></div><h3>No product records yet</h3><p>Scan a package or add products when you’re ready to build your research dataset.</p><button className="button primary" onClick={()=>setPage('Scan label')}><ScanLine size={15}/> Scan first product</button><div className="template-links">{['dataset_template.csv','ground_truth_template.csv','evaluation_template.csv'].map(x=><button key={x} onClick={()=>download(x,`${x.includes('ground')?'product_id,nutrient,value,unit,basis,source_text,verified_by\n':'product_id,category,name,basis,split\n'}`,'text/csv')}>{x}</button>)}</div></div>}</>}
- {page==='Evaluation'&&<><div className="dataset-info"><Activity size={17}/><span>Computed only from manually entered ground truth. Missing OCR detections remain in the denominator; user corrections never replace stored model predictions.</span></div><div className="metric-grid">{[
-  ['Exact match accuracy',evaluation.rows?`${(100*evaluation.exact/evaluation.rows).toFixed(1)}%`:'?',`${evaluation.exact} / ${evaluation.rows} verified fields`],
-  ['Unit recognition',evaluation.rows?`${(100*evaluation.unitCorrect/evaluation.rows).toFixed(1)}%`:'?',`${evaluation.unitCorrect} / ${evaluation.rows} verified fields`],
-  ['Measurement basis',evaluation.rows?`${(100*evaluation.basisCorrect/evaluation.rows).toFixed(1)}%`:'?',`${evaluation.basisCorrect} / ${evaluation.rows} verified fields`],
-  ['Character error rate','?','Complete text ground truth needed'],
-  ['Mean absolute error',evaluation.mae===null?'?':evaluation.mae.toFixed(4),`${evaluation.comparable} comparable values`],
-  ['Root mean square error',evaluation.rmse===null?'?':evaluation.rmse.toFixed(4),`${evaluation.comparable} comparable values`],
-  ['Missing-value rate',evaluation.rows?`${(100*evaluation.missing/evaluation.rows).toFixed(1)}%`:'?',`${evaluation.missing} / ${evaluation.rows} verified fields`],
-  ['Incorrect extraction rate',evaluation.rows?`${(100*(evaluation.rows-evaluation.exact)/evaluation.rows).toFixed(1)}%`:'?',`${evaluation.rows-evaluation.exact} / ${evaluation.rows} verified fields`]
- ].map(([m,v,d])=><div className="metric-card" key={m}><span>{m}</span><b>{v}</b><small>{d}</small></div>)}</div><div className="panel evaluation-panel"><div className="panel-title"><div><h2>Evaluation dataset</h2><p>{evaluation.rows} manually verified fields ? {evaluation.comparable} comparable after unit and basis normalization.</p></div><span className="step-tag">RESEARCH</span></div>{items.length?<table className="eval-table"><thead><tr><th>Product</th><th>Category</th><th>Split</th><th>Prediction values</th><th>Verified fields</th><th>Status</th></tr></thead><tbody>{items.map(p=>{const verified=(p.groundTruth??[]).filter(f=>f.nutrient.trim()&&Number.isFinite(f.value)).length;return <tr key={p.id}><td>{p.name}</td><td>{p.category}</td><td>{p.split||'development'}</td><td>{p.predictions?.length??0}</td><td>{verified}</td><td>{verified?'Included':'Needs ground truth'}</td></tr>;})}</tbody></table>:<div className="empty-small">Add products and verified ground-truth values to calculate research metrics.</div>}<button className="button secondary" onClick={()=>download('evaluation-results.csv',evaluationCSV(items),'text/csv;charset=utf-8')}><ArrowDownToLine size={15}/> Export evaluated fields</button></div><p className="fineprint">Exact match counts unmatched or missing predictions as incorrect. Error metrics use only comparable values and express error in the ground-truth unit. Text CER/WER needs complete manually transcribed labels. No model accuracy result is reported without ground truth.</p></>}
- {page==='Compare'&&<><div className="panel compare-panel"><div className="panel-title"><div><h2>Compare products</h2><p>Select products with equivalent declared measurement bases.</p></div><span className="step-tag">2–3 PRODUCTS</span></div>{items.length<2?<div className="empty-small">Add at least two products to compare.</div>:<ComparePanel items={items}/>}</div><div className="notice-card"><CircleHelp size={18}/><div><b>Numerical comparison only</b><p>This tool does not rank products or label them healthier. Nutrient bases must match.</p></div></div></>}
- {page==='Methodology'&&<div className="content-panel"><h2>Research methodology</h2><p>This prototype separates image capture, OCR, deterministic parsing, manual review, and evaluation. Each image is preprocessed conservatively and passed to the PaddleOCR 3.x General OCR pipeline. The API returns text, confidence and polygon coordinates. Nutrient field extraction uses explicit English label aliases and regular expressions; results remain unverified until a researcher reviews them.</p><div className="method-steps">{[['01','Collect','Capture label images and record product category and measurement basis.'],['02','Extract','Run CPU PaddleOCR and retain raw text, boxes and confidence values.'],['03','Verify','Compare every extracted value to the physical label; retain original prediction.'],['04','Evaluate','Use independent ground truth and report denominators, including failed detections.']].map(([n,t,d])=><div key={n}><b>{n}</b><h3>{t}</h3><p>{d}</p></div>)}</div><h3>Scientific criteria</h3><p>Classification rules start disabled. Only criteria with a reviewed reference and approval status should be enabled; daily reference intakes are not treated as per-product thresholds.</p><h3>Data handling</h3><p>Product records live in browser IndexedDB and are not sent to the API. OCR images are held in request memory only. Create JSON backups and follow the approved institutional protocol for research data.</p><button className="button secondary" onClick={()=>download('methodology.md','# Research methodology\n\nSee the application methodology and validation protocol.\n','text/markdown')}>Export methodology note</button></div>}
- {page==='About & references'&&<div className="content-panel"><h2>About LabelLens</h2><p>Development of an AI-Based Food Label Interpretation and Nutritional Decision Support Tool for Indian Consumers. A research prototype supporting transparent label extraction and dataset evaluation.</p><div className="dataset-info"><ShieldCheck size={18}/><span>No medical advice, health score or automatic “healthier” recommendation is generated. All OCR values require review.</span></div><h3>Implementation references</h3><ul className="reference-list"><li><a href="https://paddlepaddle.github.io/PaddleX/latest/en/pipeline_usage/tutorials/ocr_pipelines/OCR.html" target="_blank" rel="noreferrer">PaddleX General OCR pipeline documentation</a> — current 3.x `create_pipeline` and `predict` interface.</li><li><a href="https://paddlepaddle.github.io/PaddleX/latest/en/installation/installation.html" target="_blank" rel="noreferrer">PaddleX installation documentation</a> — selective OCR dependency installation.</li><li><a href="https://fssai.gov.in/" target="_blank" rel="noreferrer">Food Safety and Standards Authority of India</a> — source repository for future reviewed criteria; no thresholds are enabled here.</li><li><a href="https://www.who.int/publications/i/item/9789241549028" target="_blank" rel="noreferrer">WHO Guideline: Sugars intake for adults and children</a> — daily guidance is not applied as a per-product classification rule.</li></ul><p className="fineprint">Consult current source documents and your supervisor before approving any criteria or publishing research results.</p></div>}
- {page==='Usability feedback'&&<div className="content-panel"><h2>Usability feedback</h2><div className="dataset-info"><ShieldCheck size={18}/><span>Participant data collection is disabled by default. Enable only after supervisor approval and applicable ethics review.</span></div><label className="toggle-row"><span>Enable local questionnaire for approved study</span><input type="checkbox" checked={feedbackOn} onChange={e=>setFeedbackOn(e.target.checked)}/></label>{feedbackOn?<Feedback/>:<p>When enabled, the questionnaire appears in this browser. Submissions are not transmitted or stored.</p>}</div>}
- </div><footer className="footer"><span>LabelLens Research Edition <span>·</span> Prototype v0.1</span><span>Evidence first. Explanations second.</span></footer></main></div>
+function csvValue(value: unknown) {
+  return `"${String(value ?? '').replaceAll('"', '""')}"`;
 }
 
-function ComparePanel({items}:{items:Product[]}){const [selected,setSelected]=useState<string[]>(items.slice(0,2).map(x=>x.id));const chosen=items.filter(x=>selected.includes(x.id));const metrics=['total_sugars','sodium','saturated_fat','protein','dietary_fibre','energy'];return <><div className="compare-select">{items.map(p=><label key={p.id}><input type="checkbox" checked={selected.includes(p.id)} disabled={!selected.includes(p.id)&&selected.length>=3} onChange={e=>setSelected(e.target.checked?[...selected,p.id]:selected.filter(id=>id!==p.id))}/>{p.name}</label>)}</div>{chosen.length<2?<p>Select two or three products.</p>:new Set(chosen.map(x=>x.basis)).size>1?<div className="alert error">Selected products do not share the same measurement basis.</div>:<div className="compare-table-wrap"><table className="eval-table"><thead><tr><th>Nutrient</th>{chosen.map(p=><th key={p.id}>{p.name}</th>)}</tr></thead><tbody>{metrics.map(m=><tr key={m}><td>{pretty(m)}</td>{chosen.map(p=>{const f=p.fields.find(x=>x.nutrient===m);return <td key={p.id}>{f?`${f.value} ${f.unit}`:'Not declared / detected'}</td>})}</tr>)}</tbody></table><small>Basis: {chosen[0].basis}. Values are shown as recorded; no health ranking is applied.</small></div>}</>}
-function Feedback(){const [values,setValues]=useState<Record<string,string>>({});const [done,setDone]=useState(false);return done?<p className="success-text"><Check size={17}/> Thank you. This response remains only in this page and was not transmitted.</p>:<form className="feedback-form" onSubmit={e=>{e.preventDefault();setDone(true);}}>{['Ease of use','Clarity of nutritional explanations','Perceived usefulness','Satisfaction','Willingness to use again'].map(q=><label key={q}>{q}<select required value={values[q]||''} onChange={e=>setValues({...values,[q]:e.target.value})}><option value="">Choose a rating</option>{[1,2,3,4,5].map(n=><option key={n} value={n}>{n} — {['','Strongly disagree','Disagree','Neither','Agree','Strongly agree'][n]}</option>)}</select></label>)}<button className="button primary">Submit local response</button></form>}
+function exportScans(records: Product[]) {
+  const header = ['scan_id', 'scan_name', 'created_at', 'nutrient', 'ocr_value', 'corrected_value', 'corrected_unit', 'corrected_basis', 'ocr_source_text', 'ocr_confidence', 'review_required', 'original_ocr_text'];
+  const rows: unknown[][] = [header];
+  for (const record of records) {
+    const allText = (record.ocrLines ?? []).map(line => line.text).join('\n');
+    if (!record.fields.length) rows.push([record.id, record.name, record.createdAt, '', '', '', '', '', '', '', '', allText]);
+    for (const [index, field] of record.fields.entries()) {
+      const prediction = record.predictions?.[index];
+      rows.push([record.id, record.name, record.createdAt, field.nutrient, prediction?.value ?? '', field.value, field.unit, field.basis, prediction?.source_text ?? '', prediction?.confidence ?? '', field.review_required ?? false, allText]);
+    }
+  }
+  download('labellens-scans.csv', rows.map(row => row.map(csvValue).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
+}
+
+function AppShell() {
+  const { language } = useLanguage();
+  const [researchMode, setResearchMode] = useState(false);
+  useEffect(() => { document.documentElement.lang = researchMode ? 'en' : language; }, [language, researchMode]);
+  return researchMode
+    ? <ResearchWorkspace onExit={() => setResearchMode(false)} />
+    : <ConsumerApp onResearch={() => setResearchMode(true)} />;
+}
+
+export default function App() {
+  return <LanguageProvider><AppShell /></LanguageProvider>;
+}
+
+function ConsumerApp({ onResearch }: { onResearch: () => void }) {
+  const { language, setLanguage, t } = useLanguage();
+  const [page, setPage] = useState<ConsumerPage>('home');
+  const [file, setFile] = useState<File | null>(null);
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [records, setRecords] = useState<Product[]>([]);
+  const [scanName, setScanName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const [error, setError] = useState('');
+  const [technicalError, setTechnicalError] = useState('');
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [browserWarning, setBrowserWarning] = useState(false);
+  const [reviewConfirmed, setReviewConfirmed] = useState(false);
+  const [manualNutrient, setManualNutrient] = useState('protein');
+  const [manualValue, setManualValue] = useState('');
+  const [manualUnit, setManualUnit] = useState('g');
+  const [manualBasis, setManualBasis] = useState('per_100_g');
+  const [cancelled, setCancelled] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const cameraInput = useRef<HTMLInputElement>(null);
+  const recordsRevision = useRef(0);
+  const analysisRun = useRef(0);
+  const browserOcr = import.meta.env.VITE_OCR_ENGINE !== 'server';
+
+  useEffect(() => {
+    let current = true;
+    const revision = recordsRevision.current;
+    void listProducts().then(products => { if (current && revision === recordsRevision.current) setRecords(uniqueRecords(products).sort((a, b) => b.createdAt.localeCompare(a.createdAt))); }).catch(() => { if (current) setError(t('common.saveError')); });
+    setBrowserWarning(browserOcr && (!('Worker' in window) || !('OffscreenCanvas' in window) || !('WebAssembly' in window)));
+    return () => { current = false; };
+  }, [browserOcr, t]);
+
+  useEffect(() => {
+    if (!file) { setPreviewUrl(null); return; }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  const consumerRecords = useMemo(() => records.filter(record => record.category === 'consumer-scan'), [records]);
+  const invalidDrafts = useMemo(() => Object.values(drafts).some(value => value.trim() === '' || !Number.isFinite(Number(value))), [drafts]);
+  const selectImage = (candidate?: File) => {
+    setError(''); setTechnicalError('');
+    if (!candidate) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(candidate.type) || candidate.size > 10 * 1024 * 1024) {
+      setFile(null); setAnalysis(null); setError(t('scan.invalidImage')); return;
+    }
+    analysisRun.current += 1; setBusy(false); setProgress(null); setFile(candidate); setAnalysis(null); setDrafts({}); setReviewConfirmed(false); setScanName(candidate.name.replace(/\.[^.]+$/, ''));
+    setPage('scan');
+  };
+
+  const runAnalysis = async () => {
+    if (!file) { setError(t('scan.noImage')); return; }
+    const runId = ++analysisRun.current;
+    setBusy(true); setError(''); setTechnicalError(''); setProgress({ kind: 'preparing' }); setAnalysis(null); setReviewConfirmed(false); setCancelled(false);
+    try {
+      const result = await analyze(file, model => {
+        if (runId !== analysisRun.current) return;
+        if (model.model === 'initializing') { setProgress({ kind: 'initializing' }); return; }
+        setProgress({ kind: 'model', cached: model.cached, model: model.model.includes('_det_') ? 'scan.modelDetector' : 'scan.modelRecognizer', loaded: model.loaded, total: model.total });
+      });
+      if (runId !== analysisRun.current) return;
+      setAnalysis({ ...result, predictions: (result.predictions ?? result.fields).map(field => ({ ...field })) });
+      setPage('results'); setDrafts({});
+    } catch (cause) {
+      if (runId !== analysisRun.current) return;
+      setError(t('scan.ocrError'));
+      setTechnicalError(cause instanceof Error ? cause.message : String(cause));
+    } finally { if (runId === analysisRun.current) { setBusy(false); setProgress(null); } }
+  };
+
+  const setFieldValue = (index: number, key: 'value' | 'unit' | 'basis', value: string) => {
+    if (!analysis) return;
+    setReviewConfirmed(false);
+    if (key === 'value') {
+      setDrafts(previous => ({ ...previous, [index]: value }));
+      if (!value.trim() || !Number.isFinite(Number(value))) return;
+      setDrafts(previous => { const next = { ...previous }; delete next[index]; return next; });
+    }
+    setAnalysis(previous => previous ? ({
+      ...previous,
+      fields: previous.fields.map((field, fieldIndex) => fieldIndex === index ? {
+        ...field,
+        [key]: key === 'value' ? Number(value) : value,
+        status: 'user_corrected',
+        review_required: false,
+      } as Field : field),
+    }) : previous);
+  };
+
+  const saveCurrentScan = async () => {
+    if (!analysis || invalidDrafts || !reviewConfirmed) return;
+    const product: Product = {
+      id: crypto.randomUUID(),
+      name: scanName.trim() || file?.name.replace(/\.[^.]+$/, '') || t('history.untitled'),
+      category: 'consumer-scan',
+      createdAt: new Date().toISOString(),
+      basis: analysis.fields[0]?.basis ?? 'not_detected',
+      fields: analysis.fields.map(field => ({ ...field })),
+      predictions: (analysis.predictions ?? analysis.fields).map(field => ({ ...field })),
+      imageName: analysis.image_name,
+      processingMs: analysis.processing_ms,
+      servingSizeValue: analysis.metadata?.serving_size_value ?? undefined,
+      servingSizeUnit: analysis.metadata?.serving_size_unit ?? undefined,
+      ocrLines: analysis.lines.map(line => ({ ...line, box: line.box.map(point => [...point]) })),
+      warnings: [...analysis.warnings],
+      allergens: analysis.allergens,
+      reviewedByUser: reviewConfirmed,
+    };
+    try {
+      await saveProduct(product);
+      recordsRevision.current += 1;
+      setRecords(uniqueRecords(await listProducts()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setPage('history'); setAnalysis(null); setFile(null); setDrafts({});
+    } catch { setError(t('common.saveError')); }
+  };
+
+  const openRecord = (product: Product) => {
+    setAnalysis({
+      lines: product.ocrLines ?? [], fields: product.fields.map(field => ({ ...field })),
+      predictions: (product.predictions ?? product.fields).map(field => ({ ...field })),
+      warnings: product.warnings ?? [], processing_ms: product.processingMs ?? 0,
+      image_name: product.imageName ?? '',
+      metadata: { serving_size_value: product.servingSizeValue ?? null, serving_size_unit: product.servingSizeUnit ?? null, servings_per_package: null },
+      allergens: product.allergens,
+    });
+    setScanName(product.name); setFile(null); setDrafts({}); setReviewConfirmed(product.reviewedByUser ?? false); setError(''); setPage('results');
+  };
+
+  const addManualValue = () => {
+    if (!analysis || manualValue.trim() === '' || !Number.isFinite(Number(manualValue))) return;
+    if (analysis.fields.some(field => field.nutrient === manualNutrient && field.basis === manualBasis)) { setError(t('results.valueAlreadyExists')); return; }
+    const field: Field = { nutrient: manualNutrient, value: Number(manualValue), unit: manualUnit.trim(), basis: manualBasis, source_text: '', confidence: 0, status: 'user_corrected', review_required: false, manual_entry: true };
+    setAnalysis(previous => previous ? { ...previous, fields: [...previous.fields, field] } : previous);
+    setManualValue(''); setReviewConfirmed(false); setError('');
+  };
+
+  const clearAllScans = async () => {
+    if (!consumerRecords.length || !window.confirm(t('history.confirmClear', { count: consumerRecords.length }))) return;
+    try {
+      for (const record of consumerRecords) await deleteProduct(record.id);
+      recordsRevision.current += 1;
+      setRecords(uniqueRecords(await listProducts()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      setError('');
+    } catch { setError(t('common.deleteError')); }
+  };
+
+  const cancelAnalysis = () => {
+    analysisRun.current += 1;
+    setBusy(false); setProgress(null); setAnalysis(null); setCancelled(true); setError(''); setPage('scan');
+  };
+
+  const removeRecord = async (product: Product) => {
+    if (!window.confirm(t('history.confirmDelete'))) return;
+    try {
+      await deleteProduct(product.id);
+      recordsRevision.current += 1;
+      setRecords(uniqueRecords(await listProducts()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+    }
+    catch { setError(t('common.deleteError')); }
+  };
+
+  const progressText = progress?.kind === 'preparing' ? t('scan.preparing')
+    : progress?.kind === 'initializing' ? t('scan.initializing')
+      : progress?.kind === 'model' ? t(progress.cached ? 'scan.cached' : 'scan.downloading', {
+        model: t((progress.model ?? 'scan.modelDetector') as 'scan.modelDetector' | 'scan.modelRecognizer'),
+        loaded: roundMB(progress.loaded), total: roundMB(progress.total),
+      }) : '';
+
+  const navItems: Array<{ page: ConsumerPage; label: string; icon: typeof Leaf }> = [
+    { page: 'home', label: t('nav.home'), icon: Leaf },
+    { page: 'scan', label: t('nav.scan'), icon: ScanLine },
+    { page: 'history', label: t('nav.history'), icon: FileImage },
+  ];
+
+  return <div className={`consumer-app ${language === 'hi' ? 'consumer-hindi' : ''}`}>
+    <a className="consumer-skip-link" href="#main-content">{t('common.skip')}</a>
+    <input ref={uploadInput} className="consumer-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={event => { selectImage(event.target.files?.[0]); event.currentTarget.value = ''; }} />
+    <input ref={cameraInput} className="consumer-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={event => { selectImage(event.target.files?.[0]); event.currentTarget.value = ''; }} />
+    <header className="consumer-header">
+      <a className="consumer-brand" href="#home" onClick={event => { event.preventDefault(); setPage('home'); }} aria-label={`${t('brand.name')} ${t('nav.home')}`}>
+        <span className="consumer-logo"><Leaf size={20} strokeWidth={2.3} /></span>
+        <span className="consumer-brand-text"><strong>LabelLens</strong><small>{t('brand.caption')}</small></span>
+      </a>
+      <nav className="consumer-nav" aria-label={t('brand.name')}>
+        {navItems.map(item => <button key={item.page} className={page === item.page || (page === 'results' && item.page === 'scan') ? 'is-active' : ''} onClick={() => { setPage(item.page); setError(''); }}>
+          <item.icon size={17} aria-hidden="true" /><span>{item.label}</span>
+        </button>)}
+      </nav>
+      <div className="consumer-header-actions">
+        <div className="consumer-language" role="group" aria-label={t('common.language')}>
+          <button aria-pressed={language === 'en'} onClick={() => setLanguage('en')}>EN</button>
+          <button aria-pressed={language === 'hi'} onClick={() => setLanguage('hi')}>हिन्दी</button>
+        </div>
+        <span className="consumer-local"><ShieldCheck size={15} /> <span>{t('brand.local')}</span></span>
+      </div>
+    </header>
+
+    <main id="main-content" className="consumer-main">
+      {error && <div className="consumer-alert" role="alert"><CircleHelp size={18} /><span>{error}{technicalError && <details><summary>{t('scan.errorDetail')}</summary><code>{technicalError}</code></details>}</span><button aria-label={t('common.dismiss')} onClick={() => { setError(''); setTechnicalError(''); }}><X size={17} /></button></div>}
+      {browserWarning && <div className="consumer-alert consumer-alert-warning" role="status"><CircleHelp size={18} /><span>{t('scan.browserWarning')}</span></div>}
+
+      {page === 'home' && <HomePage onScan={() => setPage('scan')} onUpload={() => { setPage('scan'); uploadInput.current?.click(); }} onCamera={() => { setPage('scan'); cameraInput.current?.click(); }} />}
+      {page === 'scan' && <ScanPage file={file} previewUrl={previewUrl} busy={busy} progress={progressText} error={error} wasCancelled={cancelled} uploadRef={uploadInput} cameraRef={cameraInput} onCancel={cancelAnalysis} onRemove={() => { analysisRun.current += 1; setBusy(false); setProgress(null); setFile(null); setAnalysis(null); setError(''); setDrafts({}); setReviewConfirmed(false); }} onRun={() => void runAnalysis()} onBack={() => setPage('home')} />}
+      {page === 'results' && analysis && <ResultsPage analysis={analysis} scanName={scanName} drafts={drafts} savingDisabled={invalidDrafts || !reviewConfirmed} reviewConfirmed={reviewConfirmed} onReviewChange={setReviewConfirmed} onAddManual={addManualValue} manualNutrient={manualNutrient} manualValue={manualValue} manualUnit={manualUnit} manualBasis={manualBasis} setManualNutrient={setManualNutrient} setManualValue={setManualValue} setManualUnit={setManualUnit} setManualBasis={setManualBasis} onNameChange={setScanName} onFieldChange={setFieldValue} onSave={() => void saveCurrentScan()} onBack={() => setPage('scan')} />}
+      {page === 'results' && !analysis && <ScanPage file={file} previewUrl={previewUrl} busy={busy} progress={progressText} error={error} wasCancelled={cancelled} uploadRef={uploadInput} cameraRef={cameraInput} onCancel={cancelAnalysis} onRemove={() => setFile(null)} onRun={() => void runAnalysis()} onBack={() => setPage('home')} />}
+      {page === 'history' && <HistoryPage records={consumerRecords} onOpen={openRecord} onDelete={product => void removeRecord(product)} onClearAll={() => void clearAllScans()} onStart={() => setPage('scan')} />}
+      {['how', 'about', 'privacy', 'help'].includes(page) && <InfoPage page={page as 'how' | 'about' | 'privacy' | 'help'} onResearch={onResearch} onScan={() => setPage('scan')} />}
+    </main>
+
+    <footer className="consumer-footer">
+      <p>{t('common.prototypeNotice')}</p>
+      <div className="consumer-footer-links">{(['how', 'about', 'privacy', 'help'] as const).map((key, index) => { const Icon = [BookOpen, Info, LockKeyhole, CircleHelp][index]; return <button key={key} onClick={() => setPage(key)}><Icon size={15} />{t(`nav.${key}`)}</button>; })}</div>
+    </footer>
+
+    <nav className="consumer-mobile-nav" aria-label={t('brand.name')}>
+      {navItems.map(item => <button key={item.page} className={page === item.page || (page === 'results' && item.page === 'scan') ? 'is-active' : ''} onClick={() => { setPage(item.page); setError(''); }}><item.icon size={19} /><span>{item.label}</span></button>)}
+    </nav>
+  </div>;
+}
+
+function HomePage({ onScan, onUpload, onCamera }: { onScan: () => void; onUpload: () => void; onCamera: () => void }) {
+  const { t } = useLanguage();
+  const steps = [
+    { title: t('home.stepOne'), body: t('home.stepOneBody'), icon: Upload },
+    { title: t('home.stepTwo'), body: t('home.stepTwoBody'), icon: Check },
+    { title: t('home.stepThree'), body: t('home.stepThreeBody'), icon: ShieldCheck },
+  ];
+  return <>
+    <section className="consumer-hero">
+      <div className="consumer-hero-copy">
+        <span className="consumer-eyebrow"><span />{t('home.eyebrow')}</span>
+        <h1>{t('home.title')}</h1>
+        <p>{t('home.subtitle')}</p>
+        <div className="consumer-hero-actions">
+          <button className="consumer-button consumer-button-primary" onClick={onScan}><ScanLine size={18} />{t('home.scan')}<ArrowRight size={17} /></button>
+          <button className="consumer-button consumer-button-quiet" onClick={onUpload}><Upload size={17} />{t('home.upload')}</button>
+          <button className="consumer-button consumer-button-quiet" onClick={onCamera}><span className="consumer-camera-icon" />{t('home.camera')}</button>
+        </div>
+      </div>
+      <div className="consumer-hero-art" aria-hidden="true">
+        <div className="consumer-art-ring ring-one" /><div className="consumer-art-ring ring-two" />
+        <div className="consumer-art-label"><div className="consumer-art-brand"><Leaf size={15} /> LabelLens</div><div className="consumer-art-title" /><div className="consumer-art-lines"><i /><i /><i /><i /><i /></div><div className="consumer-art-scan"><ScanLine size={19} /></div></div>
+        <span className="consumer-art-leaf leaf-a"><Leaf /></span><span className="consumer-art-leaf leaf-b"><Leaf /></span>
+      </div>
+    </section>
+
+    <div className="consumer-disclaimer"><ShieldCheck size={18} /><p>{t('home.disclaimer')}</p></div>
+
+    <section className="consumer-how">
+      <div className="consumer-section-heading"><span>01 — 03</span><h2>{t('home.howTitle')}</h2></div>
+      <div className="consumer-steps">{steps.map((step, index) => <article className="consumer-step" key={step.title}><div className="consumer-step-number">0{index + 1}<step.icon size={19} /></div><h3>{step.title}</h3><p>{step.body}</p></article>)}</div>
+    </section>
+    <p className="consumer-privacy-copy">{t('home.privacy')}</p>
+  </>;
+}
+
+function ScanPage({ file, previewUrl, busy, progress, error, wasCancelled, uploadRef, cameraRef, onRemove, onRun, onCancel, onBack }: {
+  file: File | null; previewUrl: string | null; busy: boolean; progress: string; error: string; wasCancelled: boolean;
+  uploadRef: RefObject<HTMLInputElement | null>; cameraRef: RefObject<HTMLInputElement | null>;
+  onRemove: () => void; onRun: () => void; onCancel: () => void; onBack: () => void;
+}) {
+  const { t } = useLanguage();
+  return <section className="consumer-page consumer-scan-page">
+    <button className="consumer-back-link" onClick={onBack}><ArrowLeft size={16} />{t('nav.home')}</button>
+    <div className="consumer-page-heading"><span className="consumer-eyebrow"><span />{t('nav.scan')}</span><h1>{t('scan.title')}</h1><p>{t('scan.subtitle')}</p></div>
+    <div className="consumer-scan-layout">
+      <section className="consumer-upload-panel">
+        <div className="consumer-upload-symbol"><Upload size={22} /></div>
+        <h2>{file ? t('scan.preview') : t('scan.subtitle')}</h2>
+        <p className="consumer-upload-formats">{t('scan.formats')}</p>
+        {file && previewUrl ? <div className="consumer-image-preview"><img src={previewUrl} alt={t('scan.preview')} /><div className="consumer-image-details"><strong title={file.name}>{file.name}</strong><span>{(file.size / 1048576).toFixed(2)} MB</span></div><button className="consumer-icon-button" aria-label={t('scan.remove')} onClick={onRemove}><X size={18} /></button></div>
+          : <div className="consumer-upload-empty"><FileImage size={26} /><span>{t('scan.formats')}</span></div>}
+        <div className="consumer-upload-actions"><button className="consumer-button consumer-button-outline" onClick={() => uploadRef.current?.click()}><Upload size={17} />{file ? t('scan.replace') : t('scan.upload')}</button><button className="consumer-button consumer-button-outline" onClick={() => cameraRef.current?.click()}><span className="consumer-camera-icon" />{t('scan.camera')}</button>{file && <button className="consumer-button consumer-button-text" onClick={onRemove}><X size={16} />{t('scan.remove')}</button>}</div>
+        <div className="consumer-local-note"><ShieldCheck size={17} /><span>{t('scan.privacy')}</span></div>
+      </section>
+      <aside className="consumer-scan-side"><div className="consumer-side-step"><span>01</span><div><strong>{t('scan.upload')}</strong><p>{t('scan.formats')}</p></div></div><div className="consumer-side-step"><span>02</span><div><strong>{t('scan.start')}</strong><p>{t('scan.notReady')}</p></div></div><div className="consumer-side-rule" /><p>{t('scan.resultReview')}</p></aside>
+    </div>
+    <div className="consumer-scan-submit"><button className="consumer-button consumer-button-primary" disabled={!file || busy} onClick={onRun}>{busy ? <><LoaderCircle className="consumer-spin" size={17} />{t('scan.processing')}</> : <><ScanLine size={18} />{error ? t('scan.retry') : t('scan.start')}<ArrowRight size={17} /></>}</button></div>
+    {busy && <div className="consumer-progress" role="status" aria-live="polite"><div className="consumer-progress-track"><span /></div><p>{progress}</p><p>{t('scan.cancelNote')}</p><button className="consumer-button consumer-button-text" onClick={onCancel}><X size={16} />{t('scan.cancel')}</button></div>}
+    {wasCancelled && <p className="consumer-muted" role="status">{t('scan.cancelled')}</p>}
+  </section>;
+}
+
+function ResultsPage({ analysis, scanName, drafts, savingDisabled, reviewConfirmed, onReviewChange, onAddManual, manualNutrient, manualValue, manualUnit, manualBasis, setManualNutrient, setManualValue, setManualUnit, setManualBasis, onNameChange, onFieldChange, onSave, onBack }: {
+  analysis: Analysis; scanName: string; drafts: Record<number, string>; savingDisabled: boolean; reviewConfirmed: boolean;
+  onReviewChange: (checked: boolean) => void; onAddManual: () => void;
+  manualNutrient: string; manualValue: string; manualUnit: string; manualBasis: string;
+  setManualNutrient: (value: string) => void; setManualValue: (value: string) => void; setManualUnit: (value: string) => void; setManualBasis: (value: string) => void;
+  onNameChange: (value: string) => void; onFieldChange: (index: number, key: 'value' | 'unit' | 'basis', value: string) => void;
+  onSave: () => void; onBack: () => void;
+}) {
+  const { language, t } = useLanguage();
+  const servingValue = analysis.metadata?.serving_size_value;
+  const servingUnit = analysis.metadata?.serving_size_unit;
+  const portionInfo = servingValue && servingUnit ? t('insights.servingDeclared', { value: servingValue, unit: servingUnit }) : t('insights.noServing');
+  return <section className="consumer-page consumer-results-page">
+    <button className="consumer-back-link" onClick={onBack}><ArrowLeft size={16} />{t('results.backToScan')}</button>
+    <div className="consumer-page-heading"><span className="consumer-eyebrow"><span />{t('results.title')}</span><h1>{t('results.title')}</h1><p>{t('scan.resultReview')}</p></div>
+    <div className="consumer-results-layout">
+      <div className="consumer-results-main">
+        <section className="consumer-report-panel">
+        <div className="consumer-report-heading"><div><span className="consumer-report-icon"><Check size={17} /></span><div><h2>{t('results.title')}</h2><p>{t('results.processingTime', { seconds: (analysis.processing_ms / 1000).toFixed(1) })}</p></div></div><span className="consumer-review-pill">{t('results.review')}</span></div>
+          {analysis.fields.length ? <div className="consumer-nutrition-table"><div className="consumer-nutrition-header"><span>{t('results.nutrient')}</span><span>{t('results.value')}</span><span>{t('results.basis')}</span><span>{t('results.unit')}</span><span>{t('results.review')}</span></div>
+            {analysis.fields.map((field, index) => <div className="consumer-nutrition-row" key={`${field.nutrient}-${field.basis}-${index}`}>
+              <div className="consumer-nutrient-cell"><strong>{nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))}</strong><small>{field.manual_entry || !analysis.predictions?.[index] ? t('results.manualEntry') : t('results.originalPrediction', { value: analysis.predictions[index].value, unit: analysis.predictions[index].unit, confidence: Math.round(analysis.predictions[index].confidence * 100) })}</small></div>
+              <input className="consumer-value-input" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.value')}`} inputMode="decimal" type="number" step="any" value={drafts[index] ?? String(field.value)} onChange={event => onFieldChange(index, 'value', event.target.value)} />
+              <select className="consumer-basis-select" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.basis')}`} value={field.basis} onChange={event => onFieldChange(index, 'basis', event.target.value)}><option value="per_100_g">{t('results.per100g')}</option><option value="per_100_ml">{t('results.per100ml')}</option><option value="per_serving">{t('results.perServing')}</option><option value="per_package">{t('results.perPackage')}</option><option value="not_detected">{t('results.unknownBasis')}</option></select>
+              <input className="consumer-unit-input" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.unit')}`} value={field.unit} onChange={event => onFieldChange(index, 'unit', event.target.value)} />
+              <span className={`consumer-field-state ${field.manual_entry || field.status === 'user_corrected' ? 'is-edited' : field.review_required ? 'needs-review' : ''}`}>{field.manual_entry ? t('results.manualEntry') : field.status === 'user_corrected' ? t('results.corrected') : field.review_required ? t('results.review') : t('results.ocr')}</span>
+            </div>)}
+          </div> : <div className="consumer-no-nutrients"><CircleHelp size={20} /><p>{t('results.noValues')}</p><strong>{t('results.noValuesZero')}</strong></div>}
+          <p className="consumer-basis-footnote">{t('results.noValuesZero')}</p>
+          <div className="consumer-manual-add"><h3>{t('results.addMissing')}</h3><div className="consumer-manual-fields"><label>{t('results.addNutrient')}<select value={manualNutrient} onChange={event => setManualNutrient(event.target.value)}>{['energy','total_fat','saturated_fat','trans_fat','total_carbohydrates','total_sugars','added_sugars','protein','dietary_fibre','sodium','salt','cholesterol'].map(nutrient => <option key={nutrient} value={nutrient}>{nutrientLabel(nutrient, language, formatNutrient(nutrient))}</option>)}</select></label><label>{t('results.enterValue')}<input type="number" inputMode="decimal" step="any" value={manualValue} onChange={event => setManualValue(event.target.value)} /></label><label>{t('results.unit')}<input value={manualUnit} onChange={event => setManualUnit(event.target.value)} /></label><label>{t('results.basis')}<select value={manualBasis} onChange={event => setManualBasis(event.target.value)}><option value="per_100_g">{t('results.per100g')}</option><option value="per_100_ml">{t('results.per100ml')}</option><option value="per_serving">{t('results.perServing')}</option><option value="per_package">{t('results.perPackage')}</option><option value="not_detected">{t('results.unknownBasis')}</option></select></label><button className="consumer-button consumer-button-outline" disabled={manualValue.trim() === '' || !Number.isFinite(Number(manualValue))} onClick={onAddManual}><Plus size={16} />{t('results.addValue')}</button></div></div>
+          {analysis.warnings.length > 0 && <div className="consumer-warnings">{analysis.warnings.map((warning, index) => <p key={`${warning}-${index}`}><CircleHelp size={16} />{translatedWarning(warning, language)}</p>)}</div>}
+          {savingDisabled && <p className="consumer-validation" role="alert">{t('common.invalidNumber')}</p>}
+        </section>
+        <section className="consumer-insights">
+          <div className="consumer-insights-head"><div><span className="consumer-eyebrow"><span />{t('insights.title')}</span><h2>{t('insights.title')}</h2></div><p>{t('insights.note')}</p></div>
+          <div className="consumer-insight-list"><div className="consumer-insight-row"><h3>{t('results.explanationTitle')}</h3><p>{reviewConfirmed ? t('results.basisExplanation') : t('results.reviewBeforeInterpret')}</p></div><div className="consumer-insight-row"><h3>{t('insights.portion')}</h3><p>{portionInfo}</p></div><div className="consumer-insight-row"><h3>{t('insights.general')}</h3><p>{t('results.guidanceUnavailable')}</p></div></div>
+          {analysis.allergens && <div className="consumer-allergen-note"><ShieldCheck size={17} /><p>{t('results.allergenWarning')} {(() => { const terms = [...analysis.allergens.contains, ...analysis.allergens.may_contain, ...analysis.allergens.potential_from_ingredients].join(', '); return terms ? t('results.allergenFound', { terms }) : t('results.allergenNone'); })()}</p></div>}
+        </section>
+      </div>
+      <aside className="consumer-evidence-panel">
+        <div className="consumer-evidence-top"><FileImage size={18} /><div><h2>{t('results.original')}</h2><span>{analysis.lines.length} {t('results.detected')}</span></div></div>
+        {analysis.lines.length ? <div className="consumer-evidence-list">{analysis.lines.map((line, index) => <div className="consumer-evidence-line" key={`${index}-${line.text}`}><p>{line.text}</p><small>{Math.round(line.confidence * 100)}%</small></div>)}</div> : <p className="consumer-no-evidence">{t('results.noValue')}</p>}
+        <details className="consumer-ocr-raw"><summary>{t('results.original')}</summary><pre>{analysis.lines.map(line => line.text).join('\n')}</pre></details>
+        <div className="consumer-save-form"><label className="consumer-review-confirm"><input type="checkbox" checked={reviewConfirmed} onChange={event => onReviewChange(event.target.checked)} />{t('results.confirmReview')}</label><p>{t('results.reviewBeforeSave')}</p><label htmlFor="scan-name">{t('results.name')}</label><input id="scan-name" value={scanName} placeholder={t('results.namePlaceholder')} onChange={event => onNameChange(event.target.value)} /><button className="consumer-button consumer-button-primary" disabled={savingDisabled} onClick={onSave}><Check size={17} />{t('results.save')}</button></div>
+      </aside>
+    </div>
+  </section>;
+}
+
+function HistoryPage({ records, onOpen, onDelete, onClearAll, onStart }: { records: Product[]; onOpen: (product: Product) => void; onDelete: (product: Product) => void; onClearAll: () => void; onStart: () => void }) {
+  const { language, t } = useLanguage();
+  const dateFormat = language === 'hi' ? 'hi-IN' : 'en-IN';
+  return <section className="consumer-page consumer-history-page">
+    <div className="consumer-history-heading"><div className="consumer-page-heading"><span className="consumer-eyebrow">{t('nav.history')}</span><h1>{t('history.title')}</h1><p>{t('history.subtitle')}</p></div><div className="consumer-history-exports"><button className="consumer-button consumer-button-outline" disabled={!records.length} onClick={() => exportScans(records)}><ArrowDownToLine size={16} />{t('history.exportCsv')}</button><button className="consumer-button consumer-button-outline" disabled={!records.length} onClick={() => download('labellens-scans.json', JSON.stringify(records, null, 2), 'application/json')}><ArrowDownToLine size={16} />{t('history.exportJson')}</button><button className="consumer-button consumer-button-text" disabled={!records.length} onClick={onClearAll}><Trash2 size={16} />{t('history.clearAll')}</button></div></div>
+    <p className="consumer-export-note">{t('history.exportNote')}</p>
+    {records.length ? <div className="consumer-history-list">{records.map(record => {
+      const date = new Date(record.createdAt);
+      const dateText = Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat(dateFormat, { dateStyle: 'medium' }).format(date);
+      const nutrientPreview = record.fields.slice(0, 2).map(field => `${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${field.value} ${field.unit}`.trim()).join(' · ');
+      return <article className="consumer-history-item" key={record.id}>
+        <div className="consumer-history-date"><span><FileImage size={18} /></span><time dateTime={record.createdAt}>{dateText}</time></div>
+        <div className="consumer-history-details"><h2>{record.name || t('history.untitled')}</h2><p>{nutrientPreview || t('history.noNutrients')}</p><small>{record.fields.length} {t('results.detected')}</small></div>
+        <div className="consumer-history-actions"><button className="consumer-button consumer-button-outline" onClick={() => onOpen(record)}>{t('history.open')}<ChevronRight size={16} /></button><button className="consumer-icon-button consumer-delete-button" aria-label={`${t('history.delete')}: ${record.name}`} onClick={() => onDelete(record)}><Trash2 size={17} /></button></div>
+      </article>;
+    })}</div> : <div className="consumer-history-empty"><span><FileImage size={23} /></span><h2>{t('history.emptyTitle')}</h2><p>{t('history.emptyBody')}</p><button className="consumer-button consumer-button-primary" onClick={onStart}><ScanLine size={17} />{t('history.start')}</button></div>}
+  </section>;
+}
+
+function InfoPage({ page, onResearch, onScan }: { page: 'how' | 'about' | 'privacy' | 'help'; onResearch: () => void; onScan: () => void }) {
+  const { t } = useLanguage();
+  const items = page === 'how' ? ['page.how.capture', 'page.how.read', 'page.how.save'] : page === 'privacy' ? ['page.privacy.local', 'page.privacy.images', 'page.privacy.requests', 'page.privacy.controls'] : [];
+  return <section className="consumer-page consumer-info-page"><button className="consumer-back-link" onClick={onScan}><ArrowLeft size={16} />{t('nav.scan')}</button><div className="consumer-page-heading"><span className="consumer-eyebrow">LabelLens</span><h1>{t(`page.${page}.title`)}</h1>{page === 'how' && <p>{t('page.how.intro')}</p>}{page === 'about' && <p>{t('page.about.body')}</p>}</div>
+    {items.length > 0 && <div className="consumer-info-cards">{items.map(key => <article className="consumer-info-card" key={key}><h2>{t(`${key}.title` as Parameters<typeof t>[0])}</h2><p>{t(`${key}.body` as Parameters<typeof t>[0])}</p></article>)}</div>}
+    {page === 'how' && <article className="consumer-info-card"><h2>{t('page.how.basis.title')}</h2><p>{t('results.basisExplanation')}</p></article>}
+    {page === 'about' && <><article className="consumer-info-card"><h2>{t('common.prototype')}</h2><p>{t('page.about.prototype')}</p></article><button className="consumer-button consumer-button-outline" onClick={onResearch}><FlaskConical size={16} />{t('page.about.research')}</button></>}
+    {page === 'help' && <div className="consumer-info-cards">{[1,2,3,4,5,6].map(number => <details className="consumer-faq" key={number}><summary>{t(`page.help.q${number}` as Parameters<typeof t>[0])}</summary><p>{t(`page.help.a${number}` as Parameters<typeof t>[0])}</p></details>)}</div>}
+    <div className="consumer-info-footer"><p>{t('common.prototypeNotice')}</p><button className="consumer-button consumer-button-primary" onClick={onScan}><ScanLine size={16} />{t('home.scan')}</button></div>
+  </section>;
+}

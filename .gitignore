@@ -8,6 +8,7 @@ frontend/.env.local
 frontend/.env.*.local
 frontend/public/ort/
 research/openfoodfacts_sample/
+research/food_label_dataset/
 research/browser_onnx_comparison/
 research/off_product_metadata_snapshot.json
 research/ocr_smoke_result.json
