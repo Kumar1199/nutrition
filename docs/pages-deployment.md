@@ -16,11 +16,11 @@ The repository is public. It contains application source, backend reference sour
 Verified in Google Chrome on this Windows workstation against the public HTTPS URL, not localhost:
 
 - App request returned HTTP 200 and the expected LabelLens title.
-- First page load measured 1.304 seconds. First upload-to-result measured 17.853 seconds, including model download, initialization and inference. The app reported 6.7 seconds for OCR processing.
-- After reload, with model files in browser storage, upload-to-result measured 13.022 seconds. The app reported 6.9 seconds for OCR processing. Model caching avoids the 21.54 MB archive download; it does not remove preprocessing and inference time.
+- After the parser/UI update, page load measured 1.322 seconds. First upload-to-result measured 23.791 seconds, including model download, initialization and inference; the app reported 9.5 seconds for OCR processing.
+- After reload, with model files in browser storage, upload-to-result measured 14.627 seconds; the app reported 8.9 seconds for OCR processing. Model caching avoids the 21.54 MB archive download; it does not remove preprocessing and inference time.
 - Both official model archives were fetched successfully (HTTP 200), with exact byte counts and SHA-256 values matching `frontend/public/models/NOTICE.md`: detector 4,843,520 bytes and recognizer 16,701,440 bytes.
-- Genuine browser OCR on `synthetic_nutrition_label.png` returned 30 text lines and extracted protein as 8. The image stayed in the browser; no `/api/` requests were observed.
-- A correction from protein 8 to 77.7 was exported to CSV and JSON. JSON retained the original OCR prediction separately.
+- Genuine browser OCR on `synthetic_nutrition_label.png` returned 30 text lines, 14 nutrient fields and extracted protein as 8. The measurement-basis column was present in the deployed result table. The image stayed in the browser; no `/api/` requests were observed.
+- A correction from protein 8 to 77.7 was exported to CSV and JSON (3,344 and 8,207 bytes in this run). JSON retained the original OCR prediction separately; CSV included both corrected and original OCR fields.
 - The 390 × 844 mobile viewport had 390 px document width. This was browser emulation, not a physical phone test.
 - No failed HTTP responses or uncaught page errors were observed during the test.
 

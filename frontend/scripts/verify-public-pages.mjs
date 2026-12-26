@@ -37,6 +37,9 @@ async function scan() {
   if (outcome !== 'complete') throw new Error(`Public OCR failed: ${await page.locator('.alert.error').first().innerText()}`);
   return {
     lines: await page.locator('.ocr-details p').count(),
+    fields: await page.locator('.field-row:not(.field-header)').count(),
+    basis_header_visible: (await page.locator('.field-header').innerText()).includes('BASIS'),
+    review_badges: await page.locator('.source-label.needs-review').count(),
     protein: await page.getByLabel('Protein value').first().inputValue(),
     resultMeta: await page.locator('.result-meta').innerText(),
   };
@@ -112,7 +115,7 @@ try {
   mkdirSync(outputDir, { recursive: true });
   writeFileSync(resolve(outputDir, 'public_pages_report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
-  if (failedResponses.length || errors.length || apiRequests.length || assets.length !== 2 || assets.some(asset => asset.status !== 200 || asset.asset_fetch_status !== 200 || asset.sha256 !== asset.expected_sha256) || !report.raw_prediction_preserved || !report.csv_contains_corrected_protein || mobileLayout.content > mobileLayout.width) process.exitCode = 1;
+  if (failedResponses.length || errors.length || apiRequests.length || assets.length !== 2 || assets.some(asset => asset.status !== 200 || asset.asset_fetch_status !== 200 || asset.sha256 !== asset.expected_sha256) || !report.raw_prediction_preserved || !report.csv_contains_corrected_protein || !first.basis_header_visible || first.fields === 0 || mobileLayout.content > mobileLayout.width) process.exitCode = 1;
 } finally {
   await browser.close();
 }
