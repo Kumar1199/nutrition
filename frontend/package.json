@@ -12,7 +12,10 @@
     "predev": "node scripts/copy-ocr-runtime.mjs",
     "prebuild": "node scripts/copy-ocr-runtime.mjs",
     "test:browser-ocr": "node scripts/browser-ocr-poc.mjs",
-    "test:public-pages": "node scripts/verify-public-pages.mjs"
+    "test:public-pages": "node scripts/verify-public-pages.mjs",
+    "test:parser": "node --test scripts/test-nutrition-parser.mjs",
+    "compare:parser": "node scripts/compare-nutrition-parser.mjs",
+    "benchmark:preprocessing": "node scripts/benchmark-preprocessing.mjs"
   },
   "dependencies": {
     "@paddleocr/paddleocr-js": "0.4.2",

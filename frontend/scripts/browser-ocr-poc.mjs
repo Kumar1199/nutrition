@@ -51,6 +51,8 @@ try {
   if (outcome === 'error') throw new Error(`Browser OCR UI error: ${await page.locator('.alert.error').innerText()}\n${browserErrors.join('\n')}`);
   console.log('UI OCR complete; checking manual correction and exports.');
   const uiLineCount = await page.locator('.ocr-details p').count();
+  const uiFieldCount = await page.locator('.field-row:not(.field-header)').count();
+  const uiBasisVisible = (await page.locator('.field-header').innerText()).includes('BASIS');
   const protein = page.getByLabel('Protein value').first();
   const originalProtein = await protein.inputValue();
   await protein.fill('77.7');
@@ -61,6 +63,9 @@ try {
   const csvDownload = await csvDownloadPromise;
   const csvPath = resolve(outputDir, 'ui-manual-correction-export.csv');
   await csvDownload.saveAs(csvPath);
+  const csvText = readFileSync(csvPath, 'utf8');
+  if (!csvText.includes('ocr_prediction_value') || !csvText.includes('ocr_source_text') || !csvText.includes('ocr_review_required') || !csvText.includes(`"${originalProtein}"`) || !csvText.includes('"77.7"'))
+    throw new Error('CSV export did not include both the OCR prediction and manual correction columns.');
   const jsonDownloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: /Backup JSON/ }).click();
   const jsonDownload = await jsonDownloadPromise;
@@ -143,15 +148,16 @@ try {
     engine: 'PP-OCRv5 mobile ONNX + ONNX Runtime Web WASM; browser images processed locally',
     model_archive_bytes: { detector: 4_843_520, recognizer: 16_701_440, total: 21_544_960 },
     initialization: initialization ? { ...initialization, seconds: initialization.elapsedMs / 1000 } : null,
-    desktop_ui: { line_count: uiLineCount, correction_original_value: originalProtein, correction_saved_value: savedCorrection.value, original_prediction_preserved: savedPrediction.value.toString() === originalProtein, csv_export_bytes: readFileSync(csvPath).length, json_export_bytes: readFileSync(jsonPath).length },
+    desktop_ui: { line_count: uiLineCount, field_rows: uiFieldCount, basis_header_visible: uiBasisVisible, correction_original_value: originalProtein, correction_saved_value: savedCorrection.value, original_prediction_preserved: savedPrediction.value.toString() === originalProtein, csv_has_prediction_and_correction: true, csv_export_bytes: readFileSync(csvPath).length, json_export_bytes: readFileSync(jsonPath).length },
     desktop_browser_errors: browserErrors,
     desktop_failed_responses: failedResponses,
     backend_api_requests_during_browser_mode: apiRequests,
     mobile_emulation: mobileResult ? { device: 'iPhone 13 Playwright emulation in Chromium', layout: mobileLayout, errors: mobileErrors, inference_ms: mobileResult.browser_metrics?.totalMs, line_count: mobileResult.lines.length, runtime: mobileResult.browser_runtime, memory_before_bytes: mobileResult.memory_before_bytes, memory_after_bytes: mobileResult.memory_after_bytes } : null,
     comparisons,
   };
+  if (mobileLayout && mobileLayout.content > mobileLayout.width) throw new Error(`Mobile page overflows horizontally: ${mobileLayout.content}px content in ${mobileLayout.width}px viewport.`);
   writeFileSync(resolve(outputDir, 'comparison_report.json'), JSON.stringify(report, null, 2));
-  console.log(JSON.stringify({ output: resolve(outputDir, 'comparison_report.json'), samples: comparisons.length, model_bytes: report.model_archive_bytes.total, init_ms: initialization?.elapsedMs, desktop_ui_lines: uiLineCount, mobile_lines: mobileResult?.lines.length ?? null, desktop_errors: browserErrors, failed_responses: failedResponses, mobile_errors: mobileErrors, api_requests: apiRequests.length }, null, 2));
+  console.log(JSON.stringify({ output: resolve(outputDir, 'comparison_report.json'), samples: comparisons.length, model_bytes: report.model_archive_bytes.total, init_ms: initialization?.elapsedMs, desktop_ui_lines: uiLineCount, ui_field_rows: uiFieldCount, basis_header_visible: uiBasisVisible, mobile_layout: mobileLayout, mobile_lines: mobileResult?.lines.length ?? null, desktop_errors: browserErrors, failed_responses: failedResponses, mobile_errors: mobileErrors, api_requests: apiRequests.length }, null, 2));
   await desktop.close();
 } finally {
   if (browser) await browser.close();

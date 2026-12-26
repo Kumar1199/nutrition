@@ -14,9 +14,10 @@ const aliases: Record<string, RegExp> = {
   salt: /salt/i,
   cholesterol: /cholesterol/i,
 };
-const valuePattern = /(\d+(?:[.,]\d+)?)\s*(kcal|kj|mg|g|ml|%)?/i;
+const valuePattern = /(?<![\d.,])((?:\d+(?:[.,]\d+)?|[.,]\d+))\s*(kcal|kj|mg|g|ml|%)?/i;
 const headerPattern = /per\s*(100\s*g|100\s*ml|serving|package)|%\s*rda|rda\s*%/i;
-type Located = { line: OCRLine; x: number; y: number };
+const aliasPattern = (alias: RegExp) => new RegExp(`(?<![\\w])(?:${alias.source})(?![\\w])`, 'i');
+type Located = { line: OCRLine; x: number; y: number; index: number };
 const basisOf = (text: string) => {
   const raw = text.match(headerPattern)?.[0]?.toLowerCase().replaceAll(' ', '') ?? '';
   if (raw.includes('100g')) return 'per_100_g';
@@ -27,12 +28,12 @@ const basisOf = (text: string) => {
 };
 
 export function parseNutrition(lines: OCRLine[]) {
-  const located: Located[] = lines.flatMap(line => {
+  const located: Located[] = lines.flatMap((line, index) => {
     const points = line.box;
     if (!points.length) return [];
     const x = points.reduce((sum, point) => sum + Number(point[0]), 0) / points.length;
     const y = points.reduce((sum, point) => sum + Number(point[1]), 0) / points.length;
-    return Number.isFinite(x) && Number.isFinite(y) ? [{ line, x, y }] : [];
+  return Number.isFinite(x) && Number.isFinite(y) ? [{ line, x, y, index }] : [];
   });
   const headers: Array<Located & { basis: string }> = [];
   const cells: Array<Located & { match: RegExpMatchArray }> = [];
@@ -41,59 +42,82 @@ export function parseNutrition(lines: OCRLine[]) {
     const text = point.line.text;
     const basis = basisOf(text);
     if (basis !== 'not_detected') headers.push({ ...point, basis });
-    if (/\b\d+(?:[.,]\d+)?\s*%/.test(text) && !Object.values(aliases).some(alias => alias.test(text))) continue;
+    if (/\b\d+(?:[.,]\d+)?\s*%/.test(text) && !Object.values(aliases).some(alias => aliasPattern(alias).test(text))) continue;
     const numeric = text.match(valuePattern);
     if (numeric && (numeric[2] || /\d/.test(text))) cells.push({ ...point, match: numeric });
     for (const [nutrient, alias] of Object.entries(aliases)) {
-      if (alias.test(text)) { labels.push({ ...point, nutrient, numeric }); break; }
+      if (aliasPattern(alias).test(text)) { labels.push({ ...point, nutrient, numeric }); break; }
     }
   }
 
   const fields: Field[] = [];
-  const consumed = new Set<OCRLine>();
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const rowTolerance = (label: Located) => Math.max(12, Math.min(34, Math.round((label.line.box.length ? Math.max(...label.line.box.map(point => Number(point[1]))) - Math.min(...label.line.box.map(point => Number(point[1]))) : 20) * 0.85)));
   for (const label of labels) {
     let candidates: Array<{ line: OCRLine; x: number; y: number; match: RegExpMatchArray }>;
     if (label.numeric) {
       candidates = [{ line: label.line, x: label.x, y: label.y, match: label.numeric }];
-      consumed.add(label.line);
     } else {
-      candidates = cells.filter(cell => !consumed.has(cell.line) && Math.abs(cell.y - label.y) <= 34 && cell.x > label.x + 45)
-        .sort((a, b) => Math.abs(a.y - label.y) - Math.abs(b.y - label.y) || a.x - b.x);
-      if (candidates.length) {
-        const bestY = candidates[0].y;
-        candidates = candidates.filter(cell => Math.abs(cell.y - bestY) <= 16);
-        candidates.forEach(cell => consumed.add(cell.line));
-      }
+      const tolerance = rowTolerance(label);
+      const sameRow = cells.filter(cell => cell.index !== label.index && Math.abs(cell.y - label.y) <= tolerance && cell.x > label.x + 8)
+        .sort((a, b) => a.x - b.x);
+      const closeToNextLabel = (cell: typeof sameRow[number]) => labels.some(other => other.index !== label.index && Math.abs(other.y - label.y) <= tolerance && other.x > label.x && other.x < cell.x);
+      candidates = sameRow.filter(cell => !closeToNextLabel(cell)).map(cell => ({ line: cell.line, x: cell.x, y: cell.y, match: cell.match }));
+      if (!candidates.length && sameRow.some(closeToNextLabel)) warnings.push(`Could not safely assign a value to ${label.nutrient}; review the source table row.`);
     }
-    const columnHeaders = headers.filter(header => header.x > label.x + 45 && Math.abs(header.y - label.y) > 12);
+    const columnHeaders = headers.filter(header => header.x > label.x + 8 && header.y < label.y && label.y - header.y < 1200)
+      .sort((a, b) => a.x - b.x);
     for (const cell of candidates) {
+      if (/^\d{1,3},\d{3}$/.test(cell.match[1])) {
+        warnings.push(`The comma in “${cell.match[0]}” could be a decimal or thousands separator; enter the label value manually.`);
+        continue;
+      }
       const amount = Number(cell.match[1].replace(',', '.'));
       let unit = (cell.match[2] ?? '').toLowerCase();
       if (label.nutrient === 'energy' && !unit) unit = 'kcal';
-      let basis = 'not_detected';
-      if (columnHeaders.length) {
+      let basis = label.numeric ? basisOf(label.line.text) : 'not_detected';
+      if (!label.numeric && columnHeaders.length) {
         const nearest = [...columnHeaders].sort((a, b) => Math.abs(a.x - cell.x) - Math.abs(b.x - cell.x))[0];
-        if (nearest.y < cell.y && cell.y - nearest.y < 1200) basis = nearest.basis;
-      } else if (label.numeric) basis = basisOf(label.line.text);
+        if (Math.abs(nearest.x - cell.x) < Math.max(80, Math.abs(cell.x - label.x) * 0.65)) basis = nearest.basis;
+      }
+      const key = `${label.nutrient}|${basis}|${amount}|${unit}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const suspicious = /[.,]\d{4,}/.test(cell.match[1]);
       fields.push({ nutrient: label.nutrient, value: amount, unit, basis,
         source_text: `${label.line.text} | ${cell.line.text}`,
-        confidence: Math.min(label.line.confidence, cell.line.confidence), status: 'ocr_extracted' });
+        confidence: Math.min(label.line.confidence, cell.line.confidence), status: 'ocr_extracted',
+        review_required: suspicious || label.line.confidence < 0.85 || cell.line.confidence < 0.85 || basis === 'not_detected' });
     }
+  }
+  const nutrientBases = new Map<string, Field[]>();
+  for (const field of fields) {
+    const key = `${field.nutrient}|${field.basis}`;
+    nutrientBases.set(key, [...(nutrientBases.get(key) ?? []), field]);
+  }
+  for (const [key, duplicates] of nutrientBases) {
+    if (duplicates.length < 2) continue;
+    warnings.push(`Multiple ${key.split('|')[0].replaceAll('_', ' ')} values were detected for ${key.split('|')[1]}; verify the label columns.`);
+    for (const field of duplicates) field.review_required = true;
   }
   if (!located.length) {
     for (const line of lines) for (const [nutrient, alias] of Object.entries(aliases)) {
-      const match = alias.exec(line.text);
+      const match = aliasPattern(alias).exec(line.text);
       if (!match) continue;
       const numeric = line.text.slice(match.index + match[0].length).match(valuePattern);
-      if (numeric) fields.push({ nutrient, value: Number(numeric[1].replace(',', '.')), unit: (numeric[2] ?? '').toLowerCase(),
-        basis: basisOf(line.text), source_text: line.text, confidence: line.confidence, status: 'ocr_extracted' });
+      if (numeric) {
+        if (/^\d{1,3},\d{3}$/.test(numeric[1])) { warnings.push(`The comma in “${numeric[0]}” could be a decimal or thousands separator; enter the label value manually.`); break; }
+        fields.push({ nutrient, value: Number(numeric[1].replace(',', '.')), unit: (numeric[2] ?? '').toLowerCase(),
+          basis: basisOf(line.text), source_text: line.text, confidence: line.confidence, status: 'ocr_extracted',
+          review_required: line.confidence < 0.85 || basisOf(line.text) === 'not_detected' || /[.,]\d{4,}/.test(numeric[1]) });
+      }
       break;
     }
   }
   const rawText = lines.map(line => line.text).join(' ');
   const serving = rawText.match(/serving\s*size\s*[:-]?\s*(\d+(?:[.,]\d+)?)\s*(g|ml)/i);
   const count = rawText.match(/servings?\s+per\s+package\s*[:-]?\s*(\d+(?:[.,]\d+)?)/i);
-  const warnings = [];
   if (!fields.length) warnings.push('No nutrient values were detected. Inspect the OCR text and enter values manually; missing values are not zero.');
   if (fields.some(field => field.basis === 'not_detected')) warnings.push('Measurement basis was not detected for one or more values. Verify the label column manually.');
   warnings.push('Review every detected value against the package. OCR parsing does not resolve every table layout or serving basis.');

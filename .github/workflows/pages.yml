@@ -28,6 +28,8 @@ jobs:
         working-directory: frontend
       - run: npm run typecheck
         working-directory: frontend
+      - run: npm run test:parser
+        working-directory: frontend
       - run: npm run lint
         working-directory: frontend
       - run: npm run build

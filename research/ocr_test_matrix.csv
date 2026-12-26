@@ -1,0 +1,10 @@
+sample_id,source,condition,generated_from,ground_truth_status,notes
+synthetic_clear,synthetic_fixture,clear_original,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Includes zero and integer values plus 7.7 25.5 and 5.4 decimals with kcal g and mg units
+synthetic_grayscale,synthetic_fixture,grayscale,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_contrast,synthetic_fixture,contrast_stretch,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_adaptive,synthetic_fixture,adaptive_threshold,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_rotated,synthetic_fixture,rotate_90_degrees,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_blurry,synthetic_fixture,simulated_blur,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_small_text,synthetic_fixture,reduced_capture_resolution,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+synthetic_center_crop,synthetic_fixture,center_crop,backend/tests/fixtures/synthetic_nutrition_label.png,known_fixture_values,Generated in memory by benchmark-preprocessing.mjs
+openfoodfacts_india_15,openfoodfacts_sample,packaged_food_photos,research/openfoodfacts_sample/images/,no_manual_ground_truth,15 locally collected Indian packaged-food nutrition images; source predictions support implementation comparison only
