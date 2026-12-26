@@ -1,11 +1,11 @@
 import type { Field, OCRLine } from '../types';
 
 const aliases: Record<string, RegExp> = {
-  energy: /energy|calor(?:y|ies)/i,
+  energy: /energy|emergy|calor(?:y|ies)/i,
   total_carbohydrates: /total\s+carbohydrate|carbohydrate/i,
   total_sugars: /total\s+sugars?|(?<!added )sugars?/i,
   added_sugars: /added\s+sugars?/i,
-  total_fat: /total\s+fat|(?<!saturated )(?<!trans )fat/i,
+  total_fat: /total\s*fat|(?<!saturated )(?<!trans )fat/i,
   saturated_fat: /saturated\s+fat|sat(?:urated)?\.?\s*fat/i,
   trans_fat: /trans\s+fat/i,
   protein: /protein/i,
@@ -15,14 +15,15 @@ const aliases: Record<string, RegExp> = {
   cholesterol: /cholesterol/i,
 };
 const valuePattern = /(?<![\d.,])((?:\d+(?:[.,]\d+)?|[.,]\d+))\s*(kcal|kj|mg|g|ml|%)?/i;
-const headerPattern = /per\s*(100\s*g|100\s*ml|serving|package)|%\s*rda|rda\s*%/i;
+const headerPattern = /per\s*(100\s*g|100\s*ml|serv(?:e|ing)|package)|%\s*rda|rda\s*%|rda\s+per\s+serv(?:e|ing)/i;
 const aliasPattern = (alias: RegExp) => new RegExp(`(?<![\\w])(?:${alias.source})(?![\\w])`, 'i');
 type Located = { line: OCRLine; x: number; y: number; index: number };
 const basisOf = (text: string) => {
   const raw = text.match(headerPattern)?.[0]?.toLowerCase().replaceAll(' ', '') ?? '';
   if (raw.includes('100g')) return 'per_100_g';
   if (raw.includes('100ml')) return 'per_100_ml';
-  if (raw.includes('serving')) return 'per_serving';
+  if (raw.includes('rda')) return 'rda_percent';
+  if (raw.includes('serv')) return 'per_serving';
   if (raw.includes('package')) return 'per_package';
   return raw ? 'rda_percent' : 'not_detected';
 };
@@ -75,6 +76,10 @@ export function parseNutrition(lines: OCRLine[]) {
       }
       const amount = Number(cell.match[1].replace(',', '.'));
       let unit = (cell.match[2] ?? '').toLowerCase();
+      const trailing = cell.line.text.slice((cell.match.index ?? 0) + cell.match[0].length).trim();
+      const suspiciousUnitGlyph = !unit && /^(?:9|g\b|m9\b|m\s*9\b)/i.test(trailing);
+      const missingUnit = !unit && label.nutrient !== 'energy';
+      const suspectLabel = label.nutrient === 'energy' && /\bemergy\b/i.test(label.line.text);
       if (label.nutrient === 'energy' && !unit) unit = 'kcal';
       let basis = label.numeric ? basisOf(label.line.text) : 'not_detected';
       if (!label.numeric && columnHeaders.length) {
@@ -88,7 +93,9 @@ export function parseNutrition(lines: OCRLine[]) {
       fields.push({ nutrient: label.nutrient, value: amount, unit, basis,
         source_text: `${label.line.text} | ${cell.line.text}`,
         confidence: Math.min(label.line.confidence, cell.line.confidence), status: 'ocr_extracted',
-        review_required: suspicious || label.line.confidence < 0.85 || cell.line.confidence < 0.85 || basis === 'not_detected' });
+        review_required: suspicious || suspiciousUnitGlyph || missingUnit || suspectLabel || label.line.confidence < 0.85 || cell.line.confidence < 0.85 || basis === 'not_detected' });
+      if (suspiciousUnitGlyph || missingUnit) warnings.push(`The unit for ${label.nutrient} is missing or may have been misread; inspect the original label (the OCR text was not corrected).`);
+      if (suspectLabel) warnings.push(`The OCR label “${label.line.text}” may be a misread of energy; verify the source text and value.`);
     }
   }
   const nutrientBases = new Map<string, Field[]>();

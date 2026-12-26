@@ -75,3 +75,50 @@ test('does not match saturated fat inside unsaturated fatty acid labels', () => 
   ]);
   assert.deepEqual(result.fields.map(field => [field.nutrient, field.value]), [['saturated_fat', 1.2]]);
 });
+
+test('recognizes Indian beverage label headings for per 100 ml, per serve, and RDA per serve', () => {
+  const result = parseNutrition([
+    line('Per 100ml', 300, 100), line('Per serve', 480, 100), line('% RDA per serve', 650, 100),
+    line('Carbohydrate', 40, 150), line('12.2 g', 300, 150), line('24.4 g', 480, 150),
+    line('Added sugars', 40, 200), line('11.7 g', 300, 200), line('23.4 g', 480, 200), line('45.8%', 650, 200),
+    line('Sodium', 40, 250), line('10.1 mg', 300, 250), line('20.2 mg', 480, 250), line('1%', 650, 250),
+  ]);
+  assert.deepEqual(result.fields.map(({ nutrient, value, unit, basis }) => [nutrient, value, unit, basis]), [
+    ['total_carbohydrates', 12.2, 'g', 'per_100_ml'], ['total_carbohydrates', 24.4, 'g', 'per_serving'],
+    ['added_sugars', 11.7, 'g', 'per_100_ml'], ['added_sugars', 23.4, 'g', 'per_serving'],
+    ['sodium', 10.1, 'mg', 'per_100_ml'], ['sodium', 20.2, 'mg', 'per_serving'],
+  ]);
+  assert.ok(result.fields.every(field => field.basis !== 'rda_percent'));
+});
+
+test('flags an OCR 9 where a gram unit may have been printed without correcting it', () => {
+  const result = parseNutrition([
+    line('Per serve', 300, 100), line('Protein', 40, 150), line('0 9', 300, 150, 0.72),
+  ]);
+  assert.equal(result.fields[0].value, 0);
+  assert.equal(result.fields[0].unit, '');
+  assert.equal(result.fields[0].review_required, true);
+  assert.match(result.fields[0].source_text, /0 9/);
+  assert.ok(result.warnings.some(warning => warning.includes('unit for protein')));
+});
+
+test('preserves and flags real Sprite OCR confusions instead of losing those rows', () => {
+  const result = parseNutrition([
+    line('PER100ml', 354, 155), line('PER SERVE', 585, 156), line('%RDA*', 599, 116),
+    line('EMERGY', 41, 211), line('40kcal', 352, 213), line('4%', 650, 213),
+    line('CARBOHYDRATE', 46, 257), line('10g', 352, 260),
+    line('-TOTAL SUGARS', 49, 303), line('9.89', 352, 305, 0.88),
+    line('-ADDED SUGARS', 57, 348), line('9.8g', 352, 350), line('39.2%', 620, 350),
+    line('TOTALFAT', 44, 393), line('0g', 353, 394), line('0%', 630, 394),
+    line('PROTEIN', 43, 437), line('0g', 353, 438), line('SODIUM', 40, 490), line('14mg', 352, 492),
+  ]);
+  assert.deepEqual(result.fields.map(({ nutrient, value, unit, basis }) => [nutrient, value, unit, basis]), [
+    ['energy', 40, 'kcal', 'per_100_ml'], ['total_carbohydrates', 10, 'g', 'per_100_ml'],
+    ['total_sugars', 9.89, '', 'per_100_ml'], ['added_sugars', 9.8, 'g', 'per_100_ml'],
+    ['total_fat', 0, 'g', 'per_100_ml'], ['protein', 0, 'g', 'per_100_ml'], ['sodium', 14, 'mg', 'per_100_ml'],
+  ]);
+  assert.ok(result.fields.find(field => field.nutrient === 'energy')?.review_required);
+  assert.ok(result.fields.find(field => field.nutrient === 'total_sugars')?.review_required);
+  assert.ok(result.warnings.some(warning => warning.includes('EMERGY')));
+  assert.ok(result.warnings.some(warning => warning.includes('unit for total_sugars')));
+});

@@ -50,7 +50,7 @@ try {
   ]);
   if (outcome === 'error') throw new Error(`Browser OCR UI error: ${await page.locator('.alert.error').innerText()}\n${browserErrors.join('\n')}`);
   console.log('UI OCR complete; checking manual correction and exports.');
-  const uiLineCount = await page.locator('.ocr-details p').count();
+  const uiLineCount = await page.locator('.ocr-details .ocr-grid-cell').count();
   const uiFieldCount = await page.locator('.field-row:not(.field-header)').count();
   const uiBasisVisible = (await page.locator('.field-header').innerText()).includes('BASIS');
   const protein = page.getByLabel('Protein value').first();

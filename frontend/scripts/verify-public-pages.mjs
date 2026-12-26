@@ -36,7 +36,7 @@ async function scan() {
   ]);
   if (outcome !== 'complete') throw new Error(`Public OCR failed: ${await page.locator('.alert.error').first().innerText()}`);
   return {
-    lines: await page.locator('.ocr-details p').count(),
+    lines: await page.locator('.ocr-details .ocr-grid-cell').count(),
     fields: await page.locator('.field-row:not(.field-header)').count(),
     basis_header_visible: (await page.locator('.field-header').innerText()).includes('BASIS'),
     review_badges: await page.locator('.source-label.needs-review').count(),
