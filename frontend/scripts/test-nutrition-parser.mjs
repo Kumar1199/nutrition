@@ -102,6 +102,24 @@ test('flags an OCR 9 where a gram unit may have been printed without correcting 
   assert.ok(result.warnings.some(warning => warning.includes('unit for protein')));
 });
 
+test('retains an OCR 09 token and marks the low-confidence nutrient row for review', () => {
+  const result = parseNutrition([
+    line('Per 100 ml', 300, 100), line('Total fat', 40, 150), line('09', 300, 150, 0.785),
+  ]);
+  assert.equal(result.fields[0].value, 9);
+  assert.equal(result.fields[0].source_text, 'Total fat | 09');
+  assert.equal(result.fields[0].review_required, true);
+});
+
+test('surfaces near-matched energy labels for manual review without changing the value', () => {
+  const result = parseNutrition([
+    line('Per 100ml', 300, 100), line('EHERGY', 40, 150, 0.83), line('40kcal', 300, 150, 0.96),
+  ]);
+  assert.deepEqual(result.fields.map(({ nutrient, value, unit }) => [nutrient, value, unit]), [['energy', 40, 'kcal']]);
+  assert.equal(result.fields[0].source_text, 'EHERGY | 40kcal');
+  assert.equal(result.fields[0].review_required, true);
+});
+
 test('preserves and flags real Sprite OCR confusions instead of losing those rows', () => {
   const result = parseNutrition([
     line('PER100ml', 354, 155), line('PER SERVE', 585, 156), line('%RDA*', 599, 116),

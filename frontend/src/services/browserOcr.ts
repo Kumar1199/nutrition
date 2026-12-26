@@ -4,7 +4,7 @@ import type { Analysis, OCRLine } from '../types';
 import { identifyAllergens, parseNutrition } from './nutrition';
 
 export type ModelProgress = { model: string; loaded: number; total: number; cached: boolean };
-export type PreprocessingMode = 'original' | 'grayscale' | 'contrast' | 'adaptive-threshold' | 'rotate-90' | 'blur' | 'small-text' | 'center-crop';
+export type PreprocessingMode = 'original' | 'grayscale' | 'contrast' | 'adaptive-threshold' | 'rotate-90' | 'blur' | 'small-text' | 'upscale-text' | 'center-crop';
 export type BrowserStatus = { configured: boolean; reachable: boolean; ready: boolean; initialization?: InitializationSummary };
 type BrowserPipeline = Awaited<ReturnType<typeof PaddleOCR.create>>;
 let pipelinePromise: Promise<BrowserPipeline> | undefined;
@@ -87,7 +87,8 @@ export async function getBrowserOcr(onProgress?: (progress: ModelProgress) => vo
 
 async function preprocessInBrowser(file: Blob, mode: PreprocessingMode = 'original'): Promise<Blob> {
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+  const longestSide = Math.max(bitmap.width, bitmap.height);
+  const scale = mode === 'upscale-text' ? Math.min(2, 3000 / longestSide) : Math.min(1, 2400 / longestSide);
   const canvas = document.createElement('canvas');
   const captureScale = mode === 'small-text' ? 0.55 : 1;
   const width = Math.max(1, Math.round(bitmap.width * scale));

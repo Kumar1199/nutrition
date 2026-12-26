@@ -1,7 +1,7 @@
 import type { Field, OCRLine } from '../types';
 
 const aliases: Record<string, RegExp> = {
-  energy: /energy|emergy|calor(?:y|ies)/i,
+  energy: /energy|e[hm]ergy|calor(?:y|ies)/i,
   total_carbohydrates: /total\s+carbohydrate|carbohydrate/i,
   total_sugars: /total\s+sugars?|(?<!added )sugars?/i,
   added_sugars: /added\s+sugars?/i,
@@ -79,7 +79,7 @@ export function parseNutrition(lines: OCRLine[]) {
       const trailing = cell.line.text.slice((cell.match.index ?? 0) + cell.match[0].length).trim();
       const suspiciousUnitGlyph = !unit && /^(?:9|g\b|m9\b|m\s*9\b)/i.test(trailing);
       const missingUnit = !unit && label.nutrient !== 'energy';
-      const suspectLabel = label.nutrient === 'energy' && /\bemergy\b/i.test(label.line.text);
+      const suspectLabel = label.nutrient === 'energy' && /\be[hm]ergy\b/i.test(label.line.text);
       if (label.nutrient === 'energy' && !unit) unit = 'kcal';
       let basis = label.numeric ? basisOf(label.line.text) : 'not_detected';
       if (!label.numeric && columnHeaders.length) {
