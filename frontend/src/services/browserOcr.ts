@@ -1,6 +1,6 @@
 import { PaddleOCR } from '@paddleocr/paddleocr-js';
 import type { PaddleOCRCreateOptions, InitializationSummary, OcrResult } from '@paddleocr/paddleocr-js';
-import type { Analysis, OCRLine } from '../types';
+import type { Analysis, OCRLine, OCRPass } from '../types';
 import { identifyAllergens, parseNutrition } from './nutrition';
 
 export type ModelProgress = { model: string; loaded: number; total: number; cached: boolean };
@@ -85,8 +85,9 @@ export async function getBrowserOcr(onProgress?: (progress: ModelProgress) => vo
   return pipelinePromise;
 }
 
-async function preprocessInBrowser(file: Blob, mode: PreprocessingMode = 'original'): Promise<Blob> {
-  const bitmap = await createImageBitmap(file);
+async function preprocessInBrowser(file: Blob, mode: PreprocessingMode = 'original'): Promise<{ blob: Blob; width: number; height: number; sourceWidth: number; sourceHeight: number }> {
+  const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const sourceWidth = bitmap.width; const sourceHeight = bitmap.height;
   const longestSide = Math.max(bitmap.width, bitmap.height);
   const scale = mode === 'upscale-text' ? Math.min(2, 3000 / longestSide) : Math.min(1, 2400 / longestSide);
   const canvas = document.createElement('canvas');
@@ -159,25 +160,115 @@ async function preprocessInBrowser(file: Blob, mode: PreprocessingMode = 'origin
     }
     context.putImageData(image, 0, 0);
   }
-  return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not preprocess this image in the browser.')), 'image/png'));
+  const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(result => result ? resolve(result) : reject(new Error('Could not preprocess this image in the browser.')), 'image/png'));
+  return { blob, width: canvas.width, height: canvas.height, sourceWidth, sourceHeight };
 }
 
-export async function analyzeInBrowser(file: File, onProgress?: (progress: ModelProgress) => void, preprocessing: PreprocessingMode = 'original'): Promise<Analysis & { allergens: ReturnType<typeof identifyAllergens>; browser_metrics?: OcrResult['metrics']; browser_runtime?: OcrResult['runtime']; browser_initialization?: InitializationSummary | null; memory_before_bytes?: number | null; memory_after_bytes?: number | null }> {
+async function makeTableCrop(blob: Blob, crop: { x: number; y: number; width: number; height: number }) {
+  const bitmap = await createImageBitmap(blob);
+  const scale = Math.max(1, Math.min(4, 2800 / Math.max(crop.width, crop.height)));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(crop.width * scale));
+  canvas.height = Math.max(1, Math.round(crop.height * scale));
+  const context = canvas.getContext('2d');
+  if (!context) { bitmap.close(); throw new Error('Could not create the nutrition-table crop.'); }
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(bitmap, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const result = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('Could not upscale the nutrition-table crop.')), 'image/png'));
+  return { blob: result, scale };
+}
+
+function mapCropLines(lines: OCRLine[], crop: { x: number; y: number; width: number; height: number }, scale: number): OCRLine[] {
+  return lines.map(line => ({ ...line, box: line.box.map(point => [point[0] / scale + crop.x, point[1] / scale + crop.y]) }));
+}
+
+function fieldCrop(field: Analysis['fields'][number], imageWidth: number, imageHeight: number) {
+  const points = (field.source_boxes ?? []).flat();
+  if (!points.length) return null;
+  const left = Math.min(...points.map(point => Number(point[0])));
+  const right = Math.max(...points.map(point => Number(point[0])));
+  const top = Math.min(...points.map(point => Number(point[1])));
+  const bottom = Math.max(...points.map(point => Number(point[1])));
+  const padX = Math.max(14, (right - left) * 0.12);
+  const padY = Math.max(12, (bottom - top) * 0.45);
+  const x = Math.max(0, Math.floor(left - padX));
+  const y = Math.max(0, Math.floor(top - padY));
+  const x1 = Math.min(imageWidth, Math.ceil(right + padX));
+  const y1 = Math.min(imageHeight, Math.ceil(bottom + padY));
+  return x1 > x && y1 > y ? { x, y, width: x1 - x, height: y1 - y } : null;
+}
+
+function sourceFields(fields: Analysis['fields'], lines: OCRLine[], passId: string) {
+  return fields.map(field => {
+    const matches = lines.filter(line => field.source_text.split(' | ').some(text => text === line.text));
+    return { ...field, pass_id: passId, source_boxes: field.source_boxes ?? matches.map(line => line.box) };
+  });
+}
+
+function mergeTargetedFields(primary: Analysis['fields'], targeted: Analysis['fields']) {
+  const fields = primary.map(field => ({ ...field, review_reasons: [...(field.review_reasons ?? [])] }));
+  const warnings: string[] = [];
+  for (const candidate of targeted) {
+    const match = fields.find(field => field.nutrient === candidate.nutrient && field.basis === candidate.basis);
+    if (!match) {
+      fields.push({ ...candidate, review_required: true, review_reasons: [...new Set([...(candidate.review_reasons ?? []), 'detected_only_in_targeted_crop'])] });
+      warnings.push(`A targeted label crop found an additional ${candidate.nutrient} value. Verify it against the package before use.`);
+      continue;
+    }
+    const agrees = match.value === candidate.value && match.unit === candidate.unit;
+    if (agrees) continue;
+    match.alternative_predictions = [...(match.alternative_predictions ?? []), candidate];
+    match.review_required = true;
+    match.review_reasons = [...new Set([...(match.review_reasons ?? []), 'ocr_pass_disagreement'])];
+    warnings.push(`The full-image and targeted-crop readings disagree for ${candidate.nutrient}; both readings are retained for manual review.`);
+  }
+  return { fields, warnings };
+}
+
+export async function analyzeInBrowser(file: File, onProgress?: (progress: ModelProgress) => void, preprocessing: PreprocessingMode = 'original', options: { experimentalSecondPass?: boolean } = {}): Promise<Analysis & { allergens: ReturnType<typeof identifyAllergens>; browser_metrics?: OcrResult['metrics']; browser_runtime?: OcrResult['runtime']; browser_initialization?: InitializationSummary | null; memory_before_bytes?: number | null; memory_after_bytes?: number | null }> {
   const memoryBefore = getBrowserHeapBytes();
   const initializationStart = performance.now();
   const ocr = await getBrowserOcr(onProgress);
   const initialization = ocr.getInitializationSummary();
   const preprocessed = await preprocessInBrowser(file, preprocessing);
-  const results = await ocr.predict(preprocessed);
+  const results = await ocr.predict(preprocessed.blob);
   const result = results[0];
   if (!result) throw new Error('PaddleOCR returned no result for this image.');
   const lines: OCRLine[] = result.items.map(item => ({ text: item.text, confidence: item.score, box: item.poly.map(point => [point[0], point[1]]) }));
   const parsed = parseNutrition(lines);
-  const processing = result.metrics.totalMs || performance.now() - initializationStart;
+  const primaryFields = sourceFields(parsed.fields, lines, 'full-image-original');
+  const ocrPasses: OCRPass[] = [{ id: 'full-image-original', preprocessing, processing_ms: result.metrics.totalMs, lines, fields: primaryFields }];
+  let fields: Analysis['fields'] = primaryFields.map(field => ({ ...field }));
+  const warnings = [...parsed.warnings];
+  const targetedMetrics: OcrResult['metrics'][] = [];
+  const crops: Array<{ x: number; y: number; width: number; height: number }> = [];
+  const targetedRows = options.experimentalSecondPass ? fields.filter(field => (field.review_reasons ?? []).some(reason => ['missing_unit', 'possible_unit_glyph_confusion', 'ambiguous_column_assignment'].includes(reason)) || field.confidence < 0.78).slice(0, 2) : [];
+  for (const [index, field] of targetedRows.entries()) {
+    const crop = fieldCrop(field, preprocessed.width, preprocessed.height);
+    if (!crop) continue;
+    const upscaled = await makeTableCrop(preprocessed.blob, crop);
+    const targetedResult = (await ocr.predict(upscaled.blob))[0];
+    if (!targetedResult) continue;
+    const targetedLines = mapCropLines(targetedResult.items.map(item => ({ text: item.text, confidence: item.score, box: item.poly.map(point => [point[0], point[1]]) })), crop, upscaled.scale);
+    const targetedParsed = parseNutrition(targetedLines);
+    const targetedFields = sourceFields(targetedParsed.fields.filter(candidate => candidate.nutrient === field.nutrient).map(candidate => candidate.basis === 'not_detected' && field.basis !== 'not_detected' ? { ...candidate, basis: field.basis, review_reasons: [...(candidate.review_reasons ?? []), 'basis_context_from_full_image'] } : candidate), targetedLines, `uncertain-row-upscale-${index + 1}`);
+    const merged = mergeTargetedFields(fields, targetedFields);
+    fields = merged.fields;
+    warnings.push(...targetedParsed.warnings, ...merged.warnings);
+    targetedMetrics.push(targetedResult.metrics);
+    crops.push(crop);
+    ocrPasses.push({ id: `uncertain-row-upscale-${index + 1}`, preprocessing: `uncertain nutrition row crop upscaled ${upscaled.scale.toFixed(2)}x`, crop, processing_ms: targetedResult.metrics.totalMs, lines: targetedLines, fields: targetedFields });
+  }
+  const processing = (result.metrics.totalMs || performance.now() - initializationStart) + targetedMetrics.reduce((sum, metrics) => sum + metrics.totalMs, 0);
   return {
-    ...parsed, lines, allergens: identifyAllergens(lines),
+    ...parsed, fields, predictions: primaryFields.map(field => ({ ...field })), warnings: [...new Set(warnings)], lines,
+    ocr_passes: ocrPasses,
+    preprocessing: { source_width: preprocessed.sourceWidth, source_height: preprocessed.sourceHeight, primary_mode: preprocessing, ...(crops.length ? { secondary_mode: 'uncertain-row-upscale', crops } : {}) },
+    allergens: identifyAllergens(lines),
     processing_ms: Math.round(processing * 10) / 10, image_name: file.name,
-    browser_metrics: result.metrics, browser_runtime: result.runtime,
+    browser_metrics: targetedMetrics.length ? { ...result.metrics, totalMs: processing, detectedBoxes: result.metrics.detectedBoxes + targetedMetrics.reduce((sum, metrics) => sum + metrics.detectedBoxes, 0), recognizedCount: result.metrics.recognizedCount + targetedMetrics.reduce((sum, metrics) => sum + metrics.recognizedCount, 0) } : result.metrics, browser_runtime: result.runtime,
     browser_initialization: initialization,
     memory_before_bytes: memoryBefore, memory_after_bytes: getBrowserHeapBytes(),
   };

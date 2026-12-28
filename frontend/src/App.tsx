@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { ArrowDownToLine, ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, FileImage, FlaskConical, Leaf, LoaderCircle, ScanLine, ShieldCheck, Trash2, Upload, X, BookOpen, Info, LockKeyhole, Plus } from 'lucide-react';
-import type { Analysis, Field, Product } from './types';
+import type { Analysis, Field, FieldCorrection, FoodCategory, Product } from './types';
 import { analyze } from './services/api';
 import { deleteProduct, listProducts, saveProduct } from './services/store';
+import { FOOD_CATEGORIES, getAssessmentReadiness, getFieldReadiness, getServingRows, NUTRITION_SOURCES } from './services/nutritionInterpretation';
 import ResearchWorkspace from './ResearchWorkspace';
 import { LanguageProvider, nutrientLabel, translatedWarning, useLanguage } from './i18n';
 import './consumer.css';
 
 type ConsumerPage = 'home' | 'scan' | 'results' | 'history' | 'how' | 'about' | 'privacy' | 'help';
 type Progress = { kind: 'preparing' | 'initializing' | 'model'; cached?: boolean; model?: string; loaded?: number; total?: number };
+type RetakeSnapshot = { analysis: Analysis; file: File | null; drafts: Record<string, string>; scanName: string; reviewConfirmed: boolean };
 const roundMB = (bytes?: number) => ((bytes ?? 0) / 1048576).toFixed(1);
 const formatNutrient = (nutrient: string) => nutrient.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
 const uniqueRecords = (products: Product[]) => [...new Map(products.map(product => [product.id, product])).values()];
@@ -27,14 +29,19 @@ function csvValue(value: unknown) {
 }
 
 function exportScans(records: Product[]) {
-  const header = ['scan_id', 'scan_name', 'created_at', 'nutrient', 'ocr_value', 'corrected_value', 'corrected_unit', 'corrected_basis', 'ocr_source_text', 'ocr_confidence', 'review_required', 'original_ocr_text'];
+  const header = ['scan_id', 'scan_name', 'created_at', 'consumer_category', 'printed_serving_size', 'servings_per_package', 'nutrient', 'ocr_value', 'corrected_value', 'ocr_unit', 'corrected_unit', 'ocr_basis', 'corrected_basis', 'ocr_source_text', 'ocr_confidence', 'review_required', 'original_ocr_text', 'ocr_bounding_boxes_json', 'preprocessing_json', 'ocr_passes_json', 'correction_history_json'];
   const rows: unknown[][] = [header];
   for (const record of records) {
     const allText = (record.ocrLines ?? []).map(line => line.text).join('\n');
-    if (!record.fields.length) rows.push([record.id, record.name, record.createdAt, '', '', '', '', '', '', '', '', allText]);
+    const provenance = [JSON.stringify(record.preprocessing ?? {}), JSON.stringify(record.ocrPasses ?? []), JSON.stringify(record.corrections ?? [])];
+    const printedServing = record.servingSizeValue == null ? '' : `${record.servingSizeValue} ${record.servingSizeUnit ?? ''}`.trim();
+    if (!record.fields.length) rows.push([record.id, record.name, record.createdAt, record.consumerCategory ?? '', printedServing, record.servingsPerPackage ?? '', '', '', '', '', '', '', '', '', '', '', allText, JSON.stringify(record.ocrLines ?? []), ...provenance]);
     for (const [index, field] of record.fields.entries()) {
-      const prediction = record.predictions?.[index];
-      rows.push([record.id, record.name, record.createdAt, field.nutrient, prediction?.value ?? '', field.value, field.unit, field.basis, prediction?.source_text ?? '', prediction?.confidence ?? '', field.review_required ?? false, allText]);
+      // A pass identifier is shared by every row in that OCR pass. Pair by row
+      // index first; using pass_id alone incorrectly attached the first field's
+      // value to every exported nutrient.
+      const prediction = record.predictions?.[index] ?? (field.pass_id ? record.predictions?.find(item => item.pass_id === field.pass_id && item.nutrient === field.nutrient && item.basis === field.basis) : undefined);
+      rows.push([record.id, record.name, record.createdAt, record.consumerCategory ?? '', printedServing, record.servingsPerPackage ?? '', field.nutrient, prediction?.value ?? '', field.value ?? '', prediction?.unit ?? '', field.unit, prediction?.basis ?? '', field.basis, prediction?.source_text ?? '', prediction?.confidence ?? '', field.review_required ?? false, allText, JSON.stringify(prediction?.source_boxes ?? []), ...provenance]);
     }
   }
   download('labellens-scans.csv', rows.map(row => row.map(csvValue).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
@@ -64,14 +71,11 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState('');
   const [technicalError, setTechnicalError] = useState('');
-  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [browserWarning, setBrowserWarning] = useState(false);
   const [reviewConfirmed, setReviewConfirmed] = useState(false);
-  const [manualNutrient, setManualNutrient] = useState('protein');
-  const [manualValue, setManualValue] = useState('');
-  const [manualUnit, setManualUnit] = useState('g');
-  const [manualBasis, setManualBasis] = useState('per_100_g');
+  const [retakeSnapshot, setRetakeSnapshot] = useState<RetakeSnapshot | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const uploadInput = useRef<HTMLInputElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
@@ -95,7 +99,7 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
   }, [file]);
 
   const consumerRecords = useMemo(() => records.filter(record => record.category === 'consumer-scan'), [records]);
-  const invalidDrafts = useMemo(() => Object.values(drafts).some(value => value.trim() === '' || !Number.isFinite(Number(value))), [drafts]);
+  const invalidDrafts = useMemo(() => Object.entries(drafts).some(([key, value]) => key.endsWith(':value') && value.trim() !== '' && !Number.isFinite(Number(value))), [drafts]);
   const selectImage = (candidate?: File) => {
     setError(''); setTechnicalError('');
     if (!candidate) return;
@@ -117,8 +121,8 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
         setProgress({ kind: 'model', cached: model.cached, model: model.model.includes('_det_') ? 'scan.modelDetector' : 'scan.modelRecognizer', loaded: model.loaded, total: model.total });
       });
       if (runId !== analysisRun.current) return;
-      setAnalysis({ ...result, predictions: (result.predictions ?? result.fields).map(field => ({ ...field })) });
-      setPage('results'); setDrafts({});
+      setAnalysis({ ...result, predictions: (result.predictions ?? result.fields).map(field => ({ ...field })), corrections: [] });
+      setRetakeSnapshot(null); setPage('results'); setDrafts({});
     } catch (cause) {
       if (runId !== analysisRun.current) return;
       setError(t('scan.ocrError'));
@@ -126,23 +130,48 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
     } finally { if (runId === analysisRun.current) { setBusy(false); setProgress(null); } }
   };
 
-  const setFieldValue = (index: number, key: 'value' | 'unit' | 'basis', value: string) => {
+  const setFieldValue = (index: number, key: 'nutrient' | 'value' | 'unit' | 'basis', value: string) => {
+    setDrafts(previous => ({ ...previous, [`${index}:${key}`]: value }));
+  };
+
+  const setFoodCategory = (category: FoodCategory | undefined) => {
+    setAnalysis(previous => previous ? { ...previous, consumer_category: category } : previous);
+  };
+
+  const commitFieldValue = (index: number, key: 'nutrient' | 'value' | 'unit' | 'basis') => {
     if (!analysis) return;
-    setReviewConfirmed(false);
-    if (key === 'value') {
-      setDrafts(previous => ({ ...previous, [index]: value }));
-      if (!value.trim() || !Number.isFinite(Number(value))) return;
-      setDrafts(previous => { const next = { ...previous }; delete next[index]; return next; });
+    const draftKey = `${index}:${key}`;
+    if (!(draftKey in drafts)) return;
+    const field = analysis.fields[index];
+    if (!field) return;
+    const raw = drafts[draftKey];
+    const value = key === 'value' ? (raw.trim() === '' ? null : Number(raw)) : raw;
+    if (key === 'value' && value !== null && !Number.isFinite(value)) return;
+    const before = { nutrient: field.nutrient, value: field.value, unit: field.unit, basis: field.basis };
+    const after = { ...before, [key]: value } as FieldCorrection['after'];
+    const changed = before.nutrient !== after.nutrient || before.value !== after.value || before.unit !== after.unit || before.basis !== after.basis;
+    if (changed) {
+      const removeReasons = key === 'value' ? ['low_ocr_confidence', 'unusual_decimal_length', 'ocr_pass_disagreement', 'possible_nutrient_label_misread', 'value_missing']
+        : key === 'unit' ? ['missing_unit', 'possible_unit_glyph_confusion']
+          : key === 'basis' ? ['basis_not_detected', 'ambiguous_column_assignment'] : [];
+      const reviewReasons = [...(field.review_reasons ?? []).filter(reason => !removeReasons.includes(reason))];
+      if (key === 'value' && value === null) reviewReasons.push('value_missing');
+      if (key === 'unit' && typeof value === 'string' && !value.trim()) reviewReasons.push('missing_unit');
+      if (key === 'basis' && value === 'not_detected') reviewReasons.push('basis_not_detected');
+      setAnalysis(previous => previous ? ({
+        ...previous,
+        fields: previous.fields.map((item, fieldIndex) => fieldIndex === index ? {
+          ...item,
+          [key]: value,
+          status: 'user_corrected',
+          review_reasons: reviewReasons,
+          review_required: reviewReasons.length > 0,
+        } as Field : item),
+        corrections: [...(previous.corrections ?? []), { field_index: index, nutrient: before.nutrient, changed_at: new Date().toISOString(), before, after }],
+      }) : previous);
+      setReviewConfirmed(false);
     }
-    setAnalysis(previous => previous ? ({
-      ...previous,
-      fields: previous.fields.map((field, fieldIndex) => fieldIndex === index ? {
-        ...field,
-        [key]: key === 'value' ? Number(value) : value,
-        status: 'user_corrected',
-        review_required: false,
-      } as Field : field),
-    }) : previous);
+    setDrafts(previous => { const next = { ...previous }; delete next[draftKey]; return next; });
   };
 
   const saveCurrentScan = async () => {
@@ -155,13 +184,18 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
       basis: analysis.fields[0]?.basis ?? 'not_detected',
       fields: analysis.fields.map(field => ({ ...field })),
       predictions: (analysis.predictions ?? analysis.fields).map(field => ({ ...field })),
+      consumerCategory: analysis.consumer_category,
       imageName: analysis.image_name,
       processingMs: analysis.processing_ms,
       servingSizeValue: analysis.metadata?.serving_size_value ?? undefined,
       servingSizeUnit: analysis.metadata?.serving_size_unit ?? undefined,
+      servingsPerPackage: analysis.metadata?.servings_per_package ?? undefined,
       ocrLines: analysis.lines.map(line => ({ ...line, box: line.box.map(point => [...point]) })),
       warnings: [...analysis.warnings],
       allergens: analysis.allergens,
+      ocrPasses: analysis.ocr_passes?.map(pass => ({ ...pass, lines: pass.lines.map(line => ({ ...line, box: line.box.map(point => [...point]) })), fields: pass.fields.map(field => ({ ...field })) })),
+      corrections: analysis.corrections?.map(correction => ({ ...correction })),
+      preprocessing: analysis.preprocessing ? { ...analysis.preprocessing, crops: analysis.preprocessing.crops?.map(crop => ({ ...crop })) } : undefined,
       reviewedByUser: reviewConfirmed,
     };
     try {
@@ -169,6 +203,7 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
       recordsRevision.current += 1;
       setRecords(uniqueRecords(await listProducts()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
       setPage('history'); setAnalysis(null); setFile(null); setDrafts({});
+      setRetakeSnapshot(null);
     } catch { setError(t('common.saveError')); }
   };
 
@@ -176,20 +211,35 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
     setAnalysis({
       lines: product.ocrLines ?? [], fields: product.fields.map(field => ({ ...field })),
       predictions: (product.predictions ?? product.fields).map(field => ({ ...field })),
+      consumer_category: product.consumerCategory,
       warnings: product.warnings ?? [], processing_ms: product.processingMs ?? 0,
       image_name: product.imageName ?? '',
-      metadata: { serving_size_value: product.servingSizeValue ?? null, serving_size_unit: product.servingSizeUnit ?? null, servings_per_package: null },
+      metadata: { serving_size_value: product.servingSizeValue ?? null, serving_size_unit: product.servingSizeUnit ?? null, servings_per_package: product.servingsPerPackage ?? null },
       allergens: product.allergens,
+      ocr_passes: product.ocrPasses?.map(pass => ({ ...pass, lines: pass.lines.map(line => ({ ...line, box: line.box.map(point => [...point]) })), fields: pass.fields.map(field => ({ ...field })) })),
+      corrections: product.corrections?.map(correction => ({ ...correction })),
+      preprocessing: product.preprocessing ? { ...product.preprocessing, crops: product.preprocessing.crops?.map(crop => ({ ...crop })) } : undefined,
     });
     setScanName(product.name); setFile(null); setDrafts({}); setReviewConfirmed(product.reviewedByUser ?? false); setError(''); setPage('results');
   };
 
   const addManualValue = () => {
-    if (!analysis || manualValue.trim() === '' || !Number.isFinite(Number(manualValue))) return;
-    if (analysis.fields.some(field => field.nutrient === manualNutrient && field.basis === manualBasis)) { setError(t('results.valueAlreadyExists')); return; }
-    const field: Field = { nutrient: manualNutrient, value: Number(manualValue), unit: manualUnit.trim(), basis: manualBasis, source_text: '', confidence: 0, status: 'user_corrected', review_required: false, manual_entry: true };
+    if (!analysis) return;
+    const field: Field = { nutrient: 'unknown', value: null, unit: '', basis: 'not_detected', source_text: '', confidence: 0, status: 'user_corrected', review_required: true, review_reasons: ['value_missing'], manual_entry: true, pass_id: 'manual-entry', source_boxes: [] };
     setAnalysis(previous => previous ? { ...previous, fields: [...previous.fields, field] } : previous);
-    setManualValue(''); setReviewConfirmed(false); setError('');
+    setReviewConfirmed(false); setError('');
+  };
+
+  const beginRetake = () => {
+    if (analysis) setRetakeSnapshot({ analysis, file, drafts: { ...drafts }, scanName, reviewConfirmed });
+    setPage('scan'); setError('');
+  };
+
+  const restoreRetake = () => {
+    if (!retakeSnapshot) return;
+    setAnalysis(retakeSnapshot.analysis); setFile(retakeSnapshot.file); setDrafts(retakeSnapshot.drafts);
+    setScanName(retakeSnapshot.scanName); setReviewConfirmed(retakeSnapshot.reviewConfirmed);
+    setRetakeSnapshot(null); setError(''); setPage('results');
   };
 
   const clearAllScans = async () => {
@@ -258,8 +308,8 @@ function ConsumerApp({ onResearch }: { onResearch: () => void }) {
       {browserWarning && <div className="consumer-alert consumer-alert-warning" role="status"><CircleHelp size={18} /><span>{t('scan.browserWarning')}</span></div>}
 
       {page === 'home' && <HomePage onScan={() => setPage('scan')} onUpload={() => { setPage('scan'); uploadInput.current?.click(); }} onCamera={() => { setPage('scan'); cameraInput.current?.click(); }} />}
-      {page === 'scan' && <ScanPage file={file} previewUrl={previewUrl} busy={busy} progress={progressText} error={error} wasCancelled={cancelled} uploadRef={uploadInput} cameraRef={cameraInput} onCancel={cancelAnalysis} onRemove={() => { analysisRun.current += 1; setBusy(false); setProgress(null); setFile(null); setAnalysis(null); setError(''); setDrafts({}); setReviewConfirmed(false); }} onRun={() => void runAnalysis()} onBack={() => setPage('home')} />}
-      {page === 'results' && analysis && <ResultsPage analysis={analysis} scanName={scanName} drafts={drafts} savingDisabled={invalidDrafts || !reviewConfirmed} reviewConfirmed={reviewConfirmed} onReviewChange={setReviewConfirmed} onAddManual={addManualValue} manualNutrient={manualNutrient} manualValue={manualValue} manualUnit={manualUnit} manualBasis={manualBasis} setManualNutrient={setManualNutrient} setManualValue={setManualValue} setManualUnit={setManualUnit} setManualBasis={setManualBasis} onNameChange={setScanName} onFieldChange={setFieldValue} onSave={() => void saveCurrentScan()} onBack={() => setPage('scan')} />}
+      {page === 'scan' && <ScanPage file={file} previewUrl={previewUrl} busy={busy} progress={progressText} error={error} wasCancelled={cancelled} hasPreviousScan={Boolean(retakeSnapshot)} onRestoreRetake={restoreRetake} uploadRef={uploadInput} cameraRef={cameraInput} onCancel={cancelAnalysis} onRemove={() => { analysisRun.current += 1; setBusy(false); setProgress(null); setFile(null); setAnalysis(null); setError(''); setDrafts({}); setReviewConfirmed(false); }} onRun={() => void runAnalysis()} onBack={() => setPage('home')} />}
+      {page === 'results' && analysis && <ResultsPage analysis={analysis} scanName={scanName} drafts={drafts} savingDisabled={invalidDrafts || !reviewConfirmed} reviewConfirmed={reviewConfirmed} onReviewChange={setReviewConfirmed} onAddMissing={addManualValue} onNameChange={setScanName} onFieldChange={setFieldValue} onFieldCommit={commitFieldValue} onCategoryChange={setFoodCategory} onSave={() => void saveCurrentScan()} onBack={() => setPage('scan')} onRetake={beginRetake} />}
       {page === 'results' && !analysis && <ScanPage file={file} previewUrl={previewUrl} busy={busy} progress={progressText} error={error} wasCancelled={cancelled} uploadRef={uploadInput} cameraRef={cameraInput} onCancel={cancelAnalysis} onRemove={() => setFile(null)} onRun={() => void runAnalysis()} onBack={() => setPage('home')} />}
       {page === 'history' && <HistoryPage records={consumerRecords} onOpen={openRecord} onDelete={product => void removeRecord(product)} onClearAll={() => void clearAllScans()} onStart={() => setPage('scan')} />}
       {['how', 'about', 'privacy', 'help'].includes(page) && <InfoPage page={page as 'how' | 'about' | 'privacy' | 'help'} onResearch={onResearch} onScan={() => setPage('scan')} />}
@@ -312,8 +362,9 @@ function HomePage({ onScan, onUpload, onCamera }: { onScan: () => void; onUpload
   </>;
 }
 
-function ScanPage({ file, previewUrl, busy, progress, error, wasCancelled, uploadRef, cameraRef, onRemove, onRun, onCancel, onBack }: {
+function ScanPage({ file, previewUrl, busy, progress, error, wasCancelled, hasPreviousScan = false, onRestoreRetake, uploadRef, cameraRef, onRemove, onRun, onCancel, onBack }: {
   file: File | null; previewUrl: string | null; busy: boolean; progress: string; error: string; wasCancelled: boolean;
+  hasPreviousScan?: boolean; onRestoreRetake?: () => void;
   uploadRef: RefObject<HTMLInputElement | null>; cameraRef: RefObject<HTMLInputElement | null>;
   onRemove: () => void; onRun: () => void; onCancel: () => void; onBack: () => void;
 }) {
@@ -334,57 +385,219 @@ function ScanPage({ file, previewUrl, busy, progress, error, wasCancelled, uploa
       <aside className="consumer-scan-side"><div className="consumer-side-step"><span>01</span><div><strong>{t('scan.upload')}</strong><p>{t('scan.formats')}</p></div></div><div className="consumer-side-step"><span>02</span><div><strong>{t('scan.start')}</strong><p>{t('scan.notReady')}</p></div></div><div className="consumer-side-rule" /><p>{t('scan.resultReview')}</p></aside>
     </div>
     <div className="consumer-scan-submit"><button className="consumer-button consumer-button-primary" disabled={!file || busy} onClick={onRun}>{busy ? <><LoaderCircle className="consumer-spin" size={17} />{t('scan.processing')}</> : <><ScanLine size={18} />{error ? t('scan.retry') : t('scan.start')}<ArrowRight size={17} /></>}</button></div>
+    {hasPreviousScan && <button className="consumer-button consumer-button-quiet consumer-restore-scan" onClick={onRestoreRetake}>{t('results.keepCurrent')}</button>}
     {busy && <div className="consumer-progress" role="status" aria-live="polite"><div className="consumer-progress-track"><span /></div><p>{progress}</p><p>{t('scan.cancelNote')}</p><button className="consumer-button consumer-button-text" onClick={onCancel}><X size={16} />{t('scan.cancel')}</button></div>}
     {wasCancelled && <p className="consumer-muted" role="status">{t('scan.cancelled')}</p>}
   </section>;
 }
 
-function ResultsPage({ analysis, scanName, drafts, savingDisabled, reviewConfirmed, onReviewChange, onAddManual, manualNutrient, manualValue, manualUnit, manualBasis, setManualNutrient, setManualValue, setManualUnit, setManualBasis, onNameChange, onFieldChange, onSave, onBack }: {
-  analysis: Analysis; scanName: string; drafts: Record<number, string>; savingDisabled: boolean; reviewConfirmed: boolean;
-  onReviewChange: (checked: boolean) => void; onAddManual: () => void;
-  manualNutrient: string; manualValue: string; manualUnit: string; manualBasis: string;
-  setManualNutrient: (value: string) => void; setManualValue: (value: string) => void; setManualUnit: (value: string) => void; setManualBasis: (value: string) => void;
-  onNameChange: (value: string) => void; onFieldChange: (index: number, key: 'value' | 'unit' | 'basis', value: string) => void;
-  onSave: () => void; onBack: () => void;
+function ResultsPage({ analysis, scanName, drafts, savingDisabled, reviewConfirmed, onReviewChange, onAddMissing, onNameChange, onFieldChange, onFieldCommit, onCategoryChange, onSave, onBack, onRetake }: {
+  analysis: Analysis; scanName: string; drafts: Record<string, string>; savingDisabled: boolean; reviewConfirmed: boolean;
+  onReviewChange: (checked: boolean) => void; onAddMissing: () => void;
+  onNameChange: (value: string) => void; onFieldChange: (index: number, key: 'nutrient' | 'value' | 'unit' | 'basis', value: string) => void;
+  onFieldCommit: (index: number, key: 'nutrient' | 'value' | 'unit' | 'basis') => void;
+  onCategoryChange: (category: FoodCategory | undefined) => void;
+  onSave: () => void; onBack: () => void; onRetake: () => void;
 }) {
   const { language, t } = useLanguage();
-  const servingValue = analysis.metadata?.serving_size_value;
-  const servingUnit = analysis.metadata?.serving_size_unit;
-  const portionInfo = servingValue && servingUnit ? t('insights.servingDeclared', { value: servingValue, unit: servingUnit }) : t('insights.noServing');
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const nutrients = ['energy','total_fat','saturated_fat','trans_fat','total_carbohydrates','total_sugars','added_sugars','protein','dietary_fibre','sodium','salt','cholesterol'];
+  const draft = (index: number, key: string, fallback: string) => drafts[`${index}:${key}`] ?? fallback;
+  const finishEditing = (index: number) => {
+    (['nutrient', 'value', 'unit', 'basis'] as const).forEach(key => onFieldCommit(index, key));
+    setEditingIndex(null);
+  };
+  const commitOnEnter = (event: KeyboardEvent<HTMLInputElement>, index: number, key: 'value' | 'unit' | 'basis' | 'nutrient') => {
+    if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
+    if (event.key === 'Escape') { setEditingIndex(null); }
+    if (event.key === 'Tab') onFieldCommit(index, key);
+  };
   return <section className="consumer-page consumer-results-page">
     <button className="consumer-back-link" onClick={onBack}><ArrowLeft size={16} />{t('results.backToScan')}</button>
-    <div className="consumer-page-heading"><span className="consumer-eyebrow"><span />{t('results.title')}</span><h1>{t('results.title')}</h1><p>{t('scan.resultReview')}</p></div>
+    <div className="consumer-page-heading"><span className="consumer-eyebrow"><span />{t('results.title')}</span><h1>{t('results.title')}</h1><p>{t('scan.resultReview')}</p><button className="consumer-button consumer-button-quiet consumer-retake-button" onClick={onRetake}><ScanLine size={16} />{t('results.retake')}</button></div>
     <div className="consumer-results-layout">
       <div className="consumer-results-main">
         <section className="consumer-report-panel">
-        <div className="consumer-report-heading"><div><span className="consumer-report-icon"><Check size={17} /></span><div><h2>{t('results.title')}</h2><p>{t('results.processingTime', { seconds: (analysis.processing_ms / 1000).toFixed(1) })}</p></div></div><span className="consumer-review-pill">{t('results.review')}</span></div>
-          {analysis.fields.length ? <div className="consumer-nutrition-table"><div className="consumer-nutrition-header"><span>{t('results.nutrient')}</span><span>{t('results.value')}</span><span>{t('results.basis')}</span><span>{t('results.unit')}</span><span>{t('results.review')}</span></div>
-            {analysis.fields.map((field, index) => <div className="consumer-nutrition-row" key={`${field.nutrient}-${field.basis}-${index}`}>
-              <div className="consumer-nutrient-cell"><strong>{nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))}</strong><small>{field.manual_entry || !analysis.predictions?.[index] ? t('results.manualEntry') : t('results.originalPrediction', { value: analysis.predictions[index].value, unit: analysis.predictions[index].unit, confidence: Math.round(analysis.predictions[index].confidence * 100) })}</small></div>
-              <input className="consumer-value-input" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.value')}`} inputMode="decimal" type="number" step="any" value={drafts[index] ?? String(field.value)} onChange={event => onFieldChange(index, 'value', event.target.value)} />
-              <select className="consumer-basis-select" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.basis')}`} value={field.basis} onChange={event => onFieldChange(index, 'basis', event.target.value)}><option value="per_100_g">{t('results.per100g')}</option><option value="per_100_ml">{t('results.per100ml')}</option><option value="per_serving">{t('results.perServing')}</option><option value="per_package">{t('results.perPackage')}</option><option value="not_detected">{t('results.unknownBasis')}</option></select>
-              <input className="consumer-unit-input" aria-label={`${nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))} ${t('results.unit')}`} value={field.unit} onChange={event => onFieldChange(index, 'unit', event.target.value)} />
-              <span className={`consumer-field-state ${field.manual_entry || field.status === 'user_corrected' ? 'is-edited' : field.review_required ? 'needs-review' : ''}`}>{field.manual_entry ? t('results.manualEntry') : field.status === 'user_corrected' ? t('results.corrected') : field.review_required ? t('results.review') : t('results.ocr')}</span>
-            </div>)}
+          <div className="consumer-report-heading"><div><span className="consumer-report-icon"><Check size={17} /></span><div><h2>{t('results.title')}</h2><p>{t('results.processingTime', { seconds: (analysis.processing_ms / 1000).toFixed(1) })}</p></div></div><span className="consumer-review-pill">{t('results.review')}</span></div>
+          {analysis.fields.length ? <div className="consumer-nutrition-table" role="table" aria-label={t('results.title')}>
+            <div className="consumer-nutrition-header" role="row"><span role="columnheader">{t('results.nutrient')}</span><span role="columnheader">{t('results.value')}</span><span role="columnheader">{t('results.basis')}</span><span role="columnheader">{t('results.review')}</span></div>
+            {analysis.fields.map((field, index) => {
+              const uncertain = Boolean(field.review_required || field.value == null || !field.unit || field.basis === 'not_detected');
+              const isEditing = editingIndex === index;
+              const label = nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient));
+              const prediction = analysis.predictions?.[index] ?? (field.pass_id ? analysis.predictions?.find(item => item.pass_id === field.pass_id && item.nutrient === field.nutrient && item.basis === field.basis) : undefined);
+              const valueText = field.value == null ? t('results.missing') : `${field.value}${field.unit ? ` ${field.unit}` : ''}`;
+              return <div className={`consumer-nutrition-row ${uncertain ? 'row-needs-review' : ''}`} role="row" key={`${field.nutrient}-${field.basis}-${index}`}>
+                <div className="consumer-nutrient-cell" role="cell">
+                  {isEditing && field.manual_entry ? <select autoFocus aria-label={t('results.chooseNutrient')} value={draft(index, 'nutrient', field.nutrient)} onChange={event => onFieldChange(index, 'nutrient', event.target.value)} onBlur={() => onFieldCommit(index, 'nutrient')}>
+                    <option value="unknown">{t('results.chooseNutrient')}</option>{nutrients.map(nutrient => <option key={nutrient} value={nutrient}>{nutrientLabel(nutrient, language, formatNutrient(nutrient))}</option>)}
+                  </select> : <strong>{label}</strong>}
+                  <small>{field.manual_entry ? t('results.manualEntry') : prediction ? t('results.originalPrediction', { value: prediction.value ?? t('results.missing'), unit: prediction.unit, confidence: Math.round(prediction.confidence * 100) }) : ''}</small>
+                </div>
+                <div className={`consumer-value-cell ${uncertain ? 'value-needs-review' : ''}`} role="cell">
+                  {isEditing ? <div className="consumer-value-editor">
+                    <label><span className="consumer-visually-hidden">{label} {t('results.value')}</span><input autoFocus={!field.manual_entry} aria-label={`${label} ${t('results.value')}`} inputMode="decimal" type="number" step="any" value={draft(index, 'value', field.value == null ? '' : String(field.value))} onChange={event => onFieldChange(index, 'value', event.target.value)} onBlur={() => onFieldCommit(index, 'value')} onKeyDown={event => commitOnEnter(event, index, 'value')} /></label>
+                    <label><span className="consumer-visually-hidden">{label} {t('results.unit')}</span><input aria-label={`${label} ${t('results.unit')}`} value={draft(index, 'unit', field.unit)} onChange={event => onFieldChange(index, 'unit', event.target.value)} onBlur={() => onFieldCommit(index, 'unit')} onKeyDown={event => commitOnEnter(event, index, 'unit')} placeholder={t('results.unit')} /></label>
+                  </div> : <button type="button" className={`consumer-value-read ${uncertain ? 'needs-review' : ''}`} aria-label={`${label}: ${valueText}. ${t('results.tapToEdit')}`} onClick={() => setEditingIndex(index)}>{valueText}<span aria-hidden="true">?</span></button>}
+                  {field.alternative_predictions?.map((candidate, candidateIndex) => <p className="consumer-alternative-reading" key={`${candidate.pass_id}-${candidateIndex}`}>{t('results.alternativeReading')}: {candidate.value == null ? t('results.missing') : `${candidate.value} ${candidate.unit}`} ? {candidate.source_text}</p>)}
+                </div>
+                <div className="consumer-basis-cell" role="cell">{isEditing ? <select aria-label={`${label} ${t('results.basis')}`} value={draft(index, 'basis', field.basis)} onChange={event => onFieldChange(index, 'basis', event.target.value)} onBlur={() => onFieldCommit(index, 'basis')}><option value="per_100_g">{t('results.per100g')}</option><option value="per_100_ml">{t('results.per100ml')}</option><option value="per_serving">{t('results.perServing')}</option><option value="per_package">{t('results.perPackage')}</option><option value="rda_percent">RDA %</option><option value="not_detected">{t('results.unknownBasis')}</option></select> : <span>{field.basis === 'per_100_g' ? t('results.per100g') : field.basis === 'per_100_ml' ? t('results.per100ml') : field.basis === 'per_serving' ? t('results.perServing') : field.basis === 'per_package' ? t('results.perPackage') : field.basis === 'rda_percent' ? 'RDA %' : t('results.unknownBasis')}</span>}</div>
+                <div className="consumer-row-status" role="cell"><span className={`consumer-field-state ${uncertain ? 'needs-review' : field.status === 'user_corrected' ? 'is-edited' : ''}`}>{field.manual_entry && field.value == null ? t('results.missing') : uncertain ? t('results.review') : field.status === 'user_corrected' ? t('results.corrected') : t('results.ocr')}</span>{isEditing ? <button type="button" className="consumer-edit-toggle" onClick={() => finishEditing(index)}>{t('results.done')}</button> : <button type="button" className="consumer-edit-toggle" aria-label={`${label} ${t('results.tapToEdit')}`} onClick={() => setEditingIndex(index)}>{t('results.edit')}</button>}</div>
+              </div>;
+            })}
           </div> : <div className="consumer-no-nutrients"><CircleHelp size={20} /><p>{t('results.noValues')}</p><strong>{t('results.noValuesZero')}</strong></div>}
           <p className="consumer-basis-footnote">{t('results.noValuesZero')}</p>
-          <div className="consumer-manual-add"><h3>{t('results.addMissing')}</h3><div className="consumer-manual-fields"><label>{t('results.addNutrient')}<select value={manualNutrient} onChange={event => setManualNutrient(event.target.value)}>{['energy','total_fat','saturated_fat','trans_fat','total_carbohydrates','total_sugars','added_sugars','protein','dietary_fibre','sodium','salt','cholesterol'].map(nutrient => <option key={nutrient} value={nutrient}>{nutrientLabel(nutrient, language, formatNutrient(nutrient))}</option>)}</select></label><label>{t('results.enterValue')}<input type="number" inputMode="decimal" step="any" value={manualValue} onChange={event => setManualValue(event.target.value)} /></label><label>{t('results.unit')}<input value={manualUnit} onChange={event => setManualUnit(event.target.value)} /></label><label>{t('results.basis')}<select value={manualBasis} onChange={event => setManualBasis(event.target.value)}><option value="per_100_g">{t('results.per100g')}</option><option value="per_100_ml">{t('results.per100ml')}</option><option value="per_serving">{t('results.perServing')}</option><option value="per_package">{t('results.perPackage')}</option><option value="not_detected">{t('results.unknownBasis')}</option></select></label><button className="consumer-button consumer-button-outline" disabled={manualValue.trim() === '' || !Number.isFinite(Number(manualValue))} onClick={onAddManual}><Plus size={16} />{t('results.addValue')}</button></div></div>
+          <button className="consumer-button consumer-button-outline consumer-add-row" onClick={() => { setEditingIndex(analysis.fields.length); onAddMissing(); }}><Plus size={16} />{t('results.addRow')}</button>
           {analysis.warnings.length > 0 && <div className="consumer-warnings">{analysis.warnings.map((warning, index) => <p key={`${warning}-${index}`}><CircleHelp size={16} />{translatedWarning(warning, language)}</p>)}</div>}
           {savingDisabled && <p className="consumer-validation" role="alert">{t('common.invalidNumber')}</p>}
         </section>
-        <section className="consumer-insights">
-          <div className="consumer-insights-head"><div><span className="consumer-eyebrow"><span />{t('insights.title')}</span><h2>{t('insights.title')}</h2></div><p>{t('insights.note')}</p></div>
-          <div className="consumer-insight-list"><div className="consumer-insight-row"><h3>{t('results.explanationTitle')}</h3><p>{reviewConfirmed ? t('results.basisExplanation') : t('results.reviewBeforeInterpret')}</p></div><div className="consumer-insight-row"><h3>{t('insights.portion')}</h3><p>{portionInfo}</p></div><div className="consumer-insight-row"><h3>{t('insights.general')}</h3><p>{t('results.guidanceUnavailable')}</p></div></div>
+        <NutritionInterpretation analysis={analysis} valuesReviewed={reviewConfirmed} onCategoryChange={onCategoryChange} />
           {analysis.allergens && <div className="consumer-allergen-note"><ShieldCheck size={17} /><p>{t('results.allergenWarning')} {(() => { const terms = [...analysis.allergens.contains, ...analysis.allergens.may_contain, ...analysis.allergens.potential_from_ingredients].join(', '); return terms ? t('results.allergenFound', { terms }) : t('results.allergenNone'); })()}</p></div>}
-        </section>
       </div>
       <aside className="consumer-evidence-panel">
         <div className="consumer-evidence-top"><FileImage size={18} /><div><h2>{t('results.original')}</h2><span>{analysis.lines.length} {t('results.detected')}</span></div></div>
         {analysis.lines.length ? <div className="consumer-evidence-list">{analysis.lines.map((line, index) => <div className="consumer-evidence-line" key={`${index}-${line.text}`}><p>{line.text}</p><small>{Math.round(line.confidence * 100)}%</small></div>)}</div> : <p className="consumer-no-evidence">{t('results.noValue')}</p>}
         <details className="consumer-ocr-raw"><summary>{t('results.original')}</summary><pre>{analysis.lines.map(line => line.text).join('\n')}</pre></details>
+        {analysis.ocr_passes && analysis.ocr_passes.length > 0 && <details className="consumer-ocr-raw"><summary>{t('results.passDetails')}</summary>{analysis.ocr_passes.map(pass => <div key={pass.id}><strong>{pass.preprocessing}</strong><p>{pass.lines.length} {t('results.detected')} ? {(pass.processing_ms / 1000).toFixed(1)} s</p></div>)}<p>{t('results.auditSaved')}</p></details>}
         <div className="consumer-save-form"><label className="consumer-review-confirm"><input type="checkbox" checked={reviewConfirmed} onChange={event => onReviewChange(event.target.checked)} />{t('results.confirmReview')}</label><p>{t('results.reviewBeforeSave')}</p><label htmlFor="scan-name">{t('results.name')}</label><input id="scan-name" value={scanName} placeholder={t('results.namePlaceholder')} onChange={event => onNameChange(event.target.value)} /><button className="consumer-button consumer-button-primary" disabled={savingDisabled} onClick={onSave}><Check size={17} />{t('results.save')}</button></div>
       </aside>
     </div>
+  </section>;
+}
+
+function NutritionInterpretation({ analysis, valuesReviewed, onCategoryChange }: {
+  analysis: Analysis; valuesReviewed: boolean; onCategoryChange: (category: FoodCategory | undefined) => void;
+}) {
+  const { language, t } = useLanguage();
+  const key = (name: string) => name as Parameters<typeof t>[0];
+  const statusFor = (field: Field) => {
+    const readiness = getFieldReadiness(field, valuesReviewed);
+    if (readiness === 'missing_value') return t('report.status.missing');
+    if (readiness === 'missing_unit') return t('report.status.unitMissing');
+    if (readiness === 'missing_basis') return t('report.status.basisMissing');
+    if (readiness === 'verified' && field.review_required) return t('report.status.originallyUncertain');
+    if (readiness === 'verified') return t('report.status.verified');
+    return t('report.status.provisional');
+  };
+  const valueFor = (field: Field) => {
+    if (field.value === null) return t('report.status.missing');
+    return `${field.value}${field.unit ? ` ${field.unit}` : ` · ${t('report.status.unitMissing')}`}`;
+  };
+  const basisFor = (basis: string) => basis === 'per_100_g' ? t('results.per100g')
+    : basis === 'per_100_ml' ? t('results.per100ml')
+      : basis === 'per_serving' ? t('results.perServing')
+        : basis === 'per_package' ? t('results.perPackage')
+          : basis === 'rda_percent' ? 'RDA %' : t('results.unknownBasis');
+  const servings = getServingRows(analysis.fields);
+  const assessment = getAssessmentReadiness(analysis.fields, valuesReviewed);
+  const nutrients = [...new Set(analysis.fields.map(field => field.nutrient))];
+  const attention = ['total_sugars', 'saturated_fat', 'trans_fat', 'sodium'] as const;
+  const categories = FOOD_CATEGORIES;
+  const sources = Object.values(NUTRITION_SOURCES);
+  const servingEvidence = analysis.lines.filter(line => /serv(?:ing|e)|serving\s+size|\bsize\s*:/i.test(line.text));
+  const packageCountEvidence = analysis.lines.filter(line => /servings?\s+per\s+package/i.test(line.text));
+  const evidenceText = (lines: typeof analysis.lines) => lines.length
+    ? `${lines.map(line => line.text).join(' · ')} (${Math.round(Math.min(...lines.map(line => line.confidence)) * 100)}%)`
+    : t('report.metadataNoEvidence');
+  const fieldDetails = (fields: Field[]) => fields.length ? fields.map((field, index) => <span className="consumer-report-field-detail" key={`${field.nutrient}-${field.basis}-${index}`}>
+    {valueFor(field)} · {basisFor(field.basis)} · {statusFor(field)}
+  </span>) : <span className="consumer-report-unavailable">{t('report.notListed')}</span>;
+
+  return <section className="consumer-insights" aria-labelledby="nutrition-interpretation-title">
+    <div className="consumer-insights-head"><div><span className="consumer-eyebrow">{t('report.eyebrow')}</span><h2 id="nutrition-interpretation-title">{t('report.title')}</h2></div>
+      <p>{t('report.educationOnly')}</p></div>
+    <div className={`consumer-report-review ${valuesReviewed ? 'is-reviewed' : 'needs-review'}`} role="status">
+      <p>{valuesReviewed ? t('report.reviewed') : t('report.reviewPending')}</p>
+    </div>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-overview-title">
+      <h3 id="report-overview-title">{t('report.overview')}</h3>
+      {analysis.fields.length ? <div className="consumer-report-overview-list">{analysis.fields.map((field, index) => {
+        const prediction = analysis.predictions?.[index];
+        const status = statusFor(field);
+        return <article className="consumer-report-overview-item" key={`${field.nutrient}-${field.basis}-${index}`}>
+          <div><strong>{nutrientLabel(field.nutrient, language, formatNutrient(field.nutrient))}</strong><span className={`consumer-report-status ${field.value === null || !field.unit || field.basis === 'not_detected' || (!valuesReviewed && field.review_required) ? 'needs-review' : ''}`}>{status}</span></div>
+          <p>{valueFor(field)} · {basisFor(field.basis)}</p>
+          {field.review_required && <small>{t('report.status.originallyUncertain')}{prediction ? ` · ${prediction.source_text} (${Math.round(prediction.confidence * 100)}%)` : field.source_text ? ` · ${field.source_text} (${Math.round(field.confidence * 100)}%)` : ''}</small>}
+        </article>;
+      })}</div> : <p className="consumer-report-unavailable">{t('results.noValues')} {t('results.noValuesZero')}</p>}
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-meaning-title">
+      <h3 id="report-meaning-title">{t('report.nutrientMeaning')}</h3>
+      {nutrients.length ? <div className="consumer-report-explainer-grid">{nutrients.map(nutrient => {
+        const nutrientKey = `report.nutrient.${nutrient}`;
+        const nutrientFields = analysis.fields.filter(field => field.nutrient === nutrient);
+        return <article className="consumer-report-explainer" key={nutrient}>
+          <h4>{nutrientLabel(nutrient, language, formatNutrient(nutrient))}</h4>
+          <p>{t(key(nutrientKey))}</p>
+          <div>{fieldDetails(nutrientFields)}</div>
+        </article>;
+      })}</div> : <p className="consumer-report-unavailable">{t('results.noValues')}</p>}
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-attention-title">
+      <h3 id="report-attention-title">{t('report.attention')}</h3>
+      <div className="consumer-report-attention-grid">{attention.map(nutrient => {
+        const nutrientFields = analysis.fields.filter(field => field.nutrient === nutrient);
+        return <article className="consumer-report-attention" key={nutrient}>
+          <h4>{nutrientLabel(nutrient, language, formatNutrient(nutrient))}</h4>
+          <p>{t(key(`report.attention.${nutrient === 'total_sugars' ? 'sugars' : nutrient}`))}</p>
+          <div>{fieldDetails(nutrientFields)}</div>
+        </article>;
+      })}</div>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-serving-title">
+      <h3 id="report-serving-title">{t('report.serving')}</h3>
+      <div className="consumer-serving-meta">
+        <p><strong>{t('report.servingSize')}:</strong> {analysis.metadata?.serving_size_value != null && analysis.metadata.serving_size_unit ? `${analysis.metadata.serving_size_value} ${analysis.metadata.serving_size_unit}` : t('report.notPrinted')}<small>{t('report.readFromPhoto')}: {evidenceText(servingEvidence)}</small></p>
+        <p><strong>{t('report.servingsPerPack')}:</strong> {analysis.metadata?.servings_per_package != null ? analysis.metadata.servings_per_package : t('report.notPrinted')}<small>{t('report.readFromPhoto')}: {evidenceText(packageCountEvidence)}</small></p>
+      </div>
+      {servings.length ? <div className="consumer-serving-table" role="table" aria-label={t('report.serving')}>
+        <div className="consumer-serving-header" role="row"><span role="columnheader">{t('results.nutrient')}</span><span role="columnheader">{t('results.per100g')}</span><span role="columnheader">{t('results.per100ml')}</span><span role="columnheader">{t('report.perServing')}</span></div>
+        {servings.map((row, index) => <div className="consumer-serving-row" role="row" key={`${row.nutrient}-${index}`}>
+          <strong role="cell">{nutrientLabel(row.nutrient, language, formatNutrient(row.nutrient))}</strong>
+          <span role="cell" data-label={t('results.per100g')}>{fieldDetails(row.per100g)}</span>
+          <span role="cell" data-label={t('results.per100ml')}>{fieldDetails(row.per100ml)}</span>
+          <span role="cell" data-label={t('report.perServing')}>{fieldDetails(row.perServing)}</span>
+        </div>)}
+      </div> : <p className="consumer-report-unavailable">{t('report.notListed')}</p>}
+      <p className="consumer-report-caution">{t('report.basesDiffer')} {t('report.portionGuidance')}</p>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-practical-title">
+      <h3 id="report-practical-title">{t('report.practical')}</h3>
+      <p>{t('report.practicalBody')}</p><p className="consumer-report-caution">{t('report.noFrequency')}</p>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-alternatives-title">
+      <h3 id="report-alternatives-title">{t('report.alternatives')}</h3>
+      <label className="consumer-category-label" htmlFor="food-category">{t('report.category')}</label>
+      <select id="food-category" className="consumer-category-select" value={analysis.consumer_category ?? ''} onChange={event => onCategoryChange((event.target.value || undefined) as FoodCategory | undefined)}>
+        <option value="">{t('report.categoryNone')}</option>
+        {categories.map(category => <option key={category} value={category}>{t(key(`report.category.${category}`))}</option>)}
+      </select>
+      <p>{analysis.consumer_category ? t(key(`report.alt.${analysis.consumer_category}`)) : t('report.categoryUnselected')}</p>
+      <p className="consumer-report-caution">{t('report.alternativesNote')}</p>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-meal-title">
+      <h3 id="report-meal-title">{t('report.meal')}</h3>
+      <p>{analysis.consumer_category ? t(key(`report.meal.${analysis.consumer_category}`)) : t('report.mealGeneral')}</p>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-assessment-title">
+      <h3 id="report-assessment-title">{t('report.evidence')}</h3>
+      <p>{t('report.evidenceUnavailable')}</p>
+      <ul className="consumer-assessment-reasons">{assessment.reasons.map(reason => <li key={reason}>{t(key(`report.reason.${reason}`))}</li>)}</ul>
+    </section>
+
+    <section className="consumer-report-subsection" aria-labelledby="report-sources-title">
+      <h3 id="report-sources-title">{t('report.sources')}</h3><p>{t('report.sourcesNote')}</p>
+      <ul className="consumer-report-sources">{sources.map(source => <li key={source.id}><a href={source.url} target="_blank" rel="noreferrer">{source.title}</a><span>{source.publisher} · {source.supports.join('; ')}</span></li>)}</ul>
+      <small>{NUTRITION_SOURCES.icmrNin.title}: 2024 edition. The report uses general dietary variety guidance only and does not apply the document’s quantitative targets as product thresholds.</small>
+    </section>
   </section>;
 }
 

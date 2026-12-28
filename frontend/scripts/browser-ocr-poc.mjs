@@ -107,20 +107,38 @@ try {
   console.log('UI OCR complete; checking manual correction and exports.');
   await page.getByRole('button', { name: 'हिन्दी' }).click();
   await page.getByRole('heading', { name: 'पोषण लेबल के नतीजे' }).first().waitFor();
-  await page.getByLabel('प्रोटीन (Protein) मान').first().waitFor();
+  await page.locator('.consumer-insights').getByRole('heading', { name: 'इस लेबल को समझें' }).waitFor();
+  await page.locator('.consumer-insights').getByRole('heading', { name: 'भोजन को संतुलित करने के सुझाव' }).waitFor();
+  await page.locator('.consumer-nutrient-cell strong').filter({ hasText: 'Protein' }).first().waitFor();
   await page.getByRole('button', { name: 'EN', exact: true }).click();
+  for (const heading of ['Understand this label', 'What the nutrients mean', 'Why some nutrients get attention', 'Per 100 and per serving', 'Practical label guidance', 'General alternatives to compare', 'Meal balance ideas', 'Product-specific assessment', 'Sources for educational guidance'])
+    await page.locator('.consumer-insights').getByRole('heading', { name: heading }).waitFor();
+  if (!(await page.locator('.consumer-insights').innerText()).includes('No product health score or classification is generated.')) throw new Error('The consumer interpretation showed a product classification instead of the unapproved-criteria limitation.');
+  if (!(await page.locator('.consumer-serving-table').innerText()).toLowerCase().includes('per serving')) throw new Error('Per-serving values were not shown separately from per-100 values.');
+  await page.getByLabel('Food category for suggestions (optional)').selectOption('packaged_snack');
+  if (!(await page.locator('.consumer-insights').innerText()).includes('Keep the wider meal varied')) throw new Error('The selected food category did not produce its general meal-balancing guidance.');
   const uiLineCount = await page.locator('.consumer-evidence-line').count();
   const uiFieldCount = await page.locator('.consumer-nutrition-row').count();
   const uiBasisVisible = (await page.locator('.consumer-nutrition-header').innerText()).toLowerCase().includes('basis');
+  await page.getByRole('button', { name: /Retake photo/ }).click();
+  await page.getByRole('button', { name: /Return to current results/ }).click();
+  const proteinRead = page.getByRole('button', { name: /Protein: 8.*Tap to edit/ }).first();
+  const originalProtein = (await proteinRead.innerText()).match(/[0-9.]+/)?.[0] ?? '';
+  await proteinRead.click();
   const protein = page.getByLabel('Protein Value').first();
-  const originalProtein = await protein.inputValue();
   await protein.fill('77.7');
-  const manualForm = page.locator('.consumer-manual-fields');
-  await manualForm.getByLabel('Nutrient').selectOption('cholesterol');
-  await manualForm.getByLabel('Enter value').fill('0');
-  await manualForm.getByLabel('Label basis').selectOption('per_package');
-  await manualForm.getByRole('button', { name: 'Add value' }).click();
-  if (!await page.locator('.consumer-nutrition-row').filter({ hasText: 'Added by you' }).count()) throw new Error('Manually added missing value was not marked as user-entered.');
+  await page.locator('.consumer-nutrition-row').filter({ has: page.getByLabel('Protein Value') }).getByRole('button', { name: 'Done' }).click();
+  await page.getByRole('button', { name: /Add a missing nutrient/ }).click();
+  const manualRow = page.locator('.consumer-nutrition-row').last();
+  const nutrientSelect = manualRow.locator('.consumer-nutrient-cell select');
+  await nutrientSelect.focus();
+  await nutrientSelect.selectOption('cholesterol');
+  await nutrientSelect.press('Tab');
+  await manualRow.getByLabel('Cholesterol Value').fill('0');
+  await manualRow.getByLabel('Cholesterol Unit').fill('g');
+  await manualRow.getByLabel('Cholesterol Label basis').selectOption('per_package');
+  await manualRow.getByRole('button', { name: 'Done' }).click();
+  if (!(await manualRow.innerText()).includes('Added by you') || !(await manualRow.locator('.consumer-value-read').innerText()).includes('0 g')) throw new Error(`Inline nutrient row did not retain its explicit zero and unit: ${await manualRow.innerText()}`);
   if (await page.getByRole('button', { name: /Save to My Scans/ }).isEnabled()) throw new Error('Saving was allowed before explicit review confirmation.');
   await page.getByLabel(/I checked these values against the original package/).check();
   await page.getByRole('button', { name: /Save to My Scans/ }).click();
@@ -134,7 +152,7 @@ try {
   const csvPath = resolve(outputDir, 'ui-manual-correction-export.csv');
   await csvDownload.saveAs(csvPath);
   const csvText = readFileSync(csvPath, 'utf8');
-  if (!csvText.includes('ocr_value') || !csvText.includes('corrected_value') || !csvText.includes('original_ocr_text') || !csvText.includes(`"${originalProtein}"`) || !csvText.includes('"77.7"'))
+  if (!csvText.includes('ocr_value') || !csvText.includes('corrected_value') || !csvText.includes('original_ocr_text') || !csvText.includes('consumer_category') || !csvText.includes('"packaged_snack"') || !csvText.includes(`"${originalProtein}"`) || !csvText.includes('"77.7"'))
     throw new Error('CSV export did not include original OCR text, the OCR prediction, and manual correction.');
   const jsonDownloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: /Export JSON/ }).click();
@@ -145,12 +163,13 @@ try {
   const savedPrediction = backedUp.predictions.find(field => field.nutrient === 'protein');
   const savedCorrection = backedUp.fields.find(field => field.nutrient === 'protein');
   const savedManualValue = backedUp.fields.find(field => field.nutrient === 'cholesterol' && field.manual_entry);
+  if (backedUp.consumerCategory !== 'packaged_snack' || backedUp.servingSizeValue !== 30 || backedUp.servingsPerPackage !== 4) throw new Error('Food category or printed serving details were not saved in the scan export.');
   if (!savedPrediction || savedPrediction.value.toString() !== originalProtein || savedCorrection.value !== 77.7)
     throw new Error('Manual correction/export did not preserve the separate original OCR prediction.');
   if (!savedManualValue || savedManualValue.value !== 0 || savedManualValue.basis !== 'per_package') throw new Error('Explicit manually entered zero or its basis was not saved distinctly.');
-  if (!backedUp.ocrLines?.length) throw new Error('JSON export did not preserve original OCR text regions.');
+  if (!backedUp.ocrLines?.length || !backedUp.ocrPasses?.length || !backedUp.preprocessing || !backedUp.corrections?.length) throw new Error('JSON export did not preserve OCR passes, preprocessing, regions, or correction history.');
   await page.getByRole('button', { name: /Open scan/ }).click();
-  if (await page.getByLabel('Protein Value').first().inputValue() !== '77.7') throw new Error('Saved scan did not reopen with the corrected value.');
+  if (!(await page.getByRole('button', { name: /Protein: 77.7.*Tap to edit/ }).first().innerText()).includes('77.7')) throw new Error('Saved scan did not reopen with the corrected value.');
   await page.getByRole('button', { name: /Save to My Scans/ }).click();
   await page.getByRole('button', { name: /My Scans/ }).last().click();
   await page.getByRole('heading', { name: 'My Scans' }).waitFor();

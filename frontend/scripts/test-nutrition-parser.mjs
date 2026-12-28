@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseNutrition } from '../src/services/nutrition.ts';
+import { findNutritionTableRegion, parseNutrition } from '../src/services/nutrition.ts';
 
 const line = (text, x, y, confidence = 0.98) => ({
   text,
@@ -39,6 +39,30 @@ test('retains zeros and decimal punctuation without guessing OCR corrections', (
   assert.match(protein?.source_text ?? '', /9 g/);
 });
 
+test('preserves 10.9, 0.9, explicit zero, nine, and their printed units', () => {
+  const result = parseNutrition([
+    line('Per 100 g', 350, 100),
+    line('Total carbohydrates', 40, 150), line('10.9 g', 350, 150),
+    line('Sodium', 40, 200), line('0.9 mg', 350, 200),
+    line('Total fat', 40, 250), line('0 g', 350, 250),
+    line('Protein', 40, 300), line('9 g', 350, 300),
+  ]);
+  assert.deepEqual(result.fields.map(field => [field.value, field.unit]), [[10.9, 'g'], [0.9, 'mg'], [0, 'g'], [9, 'g']]);
+});
+
+test('keeps missing values absent and flags values whose unit was omitted', () => {
+  const result = parseNutrition([
+    line('Per 100 g', 350, 100),
+    line('Protein', 40, 150), line('8.0', 350, 150),
+    line('Sodium', 40, 200),
+  ]);
+  assert.equal(result.fields.length, 1);
+  assert.equal(result.fields[0].value, 8);
+  assert.equal(result.fields[0].unit, '');
+  assert.ok(result.fields[0].review_reasons.includes('missing_unit'));
+  assert.equal(result.fields.some(field => field.nutrient === 'sodium'), false);
+});
+
 test('deduplicates repeated OCR detections and flags repeated same-basis amounts for review', () => {
   const result = parseNutrition([
     line('Per serving', 350, 100),
@@ -55,6 +79,32 @@ test('records table values with unknown basis as requiring verification', () => 
   assert.equal(result.fields[0].basis, 'not_detected');
   assert.equal(result.fields[0].review_required, true);
   assert.ok(result.warnings.some(warning => warning.includes('Measurement basis')));
+});
+
+test('flags a value positioned ambiguously between serving-column headings', () => {
+  const result = parseNutrition([
+    line('Per 100 g', 300, 100), line('Per serving', 500, 100),
+    line('Protein', 40, 150), line('9.8 g', 417, 150),
+  ]);
+  assert.equal(result.fields.length, 1);
+  assert.equal(result.fields[0].value, 9.8);
+  assert.equal(result.fields[0].review_required, true);
+  assert.ok(result.fields[0].review_reasons.includes('ambiguous_column_assignment'));
+});
+
+test('finds a bounded nutrition-table crop from label, numeric, and header boxes', () => {
+  const result = findNutritionTableRegion([
+    line('Brand name', 700, 30),
+    line('Nutrition Information', 100, 100), line('Per 100 g', 350, 130),
+    line('Protein', 100, 180), line('8.0 g', 350, 180),
+    line('Sodium', 100, 220), line('240 mg', 350, 220),
+  ], 1000, 800);
+  assert.ok(result);
+  assert.ok(result.x < 100);
+  assert.ok(result.y < 130);
+  assert.ok(result.x + result.width > 370);
+  assert.ok(result.y + result.height > 240);
+  assert.ok(result.x + result.width < 700);
 });
 
 test('parses leading decimal points and refuses ambiguous comma grouping', () => {

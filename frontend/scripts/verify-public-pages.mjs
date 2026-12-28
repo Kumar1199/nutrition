@@ -32,12 +32,15 @@ async function scan() {
     page.locator('.consumer-results-layout').waitFor({ timeout: 180_000 }).then(() => 'complete'),
     page.locator('.consumer-alert').waitFor({ timeout: 180_000 }).then(() => 'error'),
   ]);
-  if (outcome !== 'complete') throw new Error(`Public label reading failed: ${await page.locator('.consumer-alert').innerText()}`);
+  if (outcome !== 'complete') {
+    await page.locator('.consumer-alert details summary').click().catch(() => {});
+    throw new Error(`Public label reading failed: ${await page.locator('.consumer-alert').innerText()} requests=${JSON.stringify(failedResponses)} errors=${JSON.stringify(errors)}`);
+  }
   return {
     lines: await page.locator('.consumer-evidence-line').count(),
     fields: await page.locator('.consumer-nutrition-row').count(),
     basis_header_visible: (await page.locator('.consumer-nutrition-header').innerText()).toLowerCase().includes('basis'),
-    protein: await page.getByLabel('Protein Value').first().inputValue(),
+    protein: await page.getByRole('button', { name: /Protein: .*Tap to edit/ }).first().innerText(),
     processing_label: await page.locator('.consumer-report-heading p').innerText(),
   };
 }
@@ -79,9 +82,12 @@ try {
   const afterCachedRead = modelResponses.filter(model => !model.fromServiceWorker).length;
   if (afterCachedRead !== beforeCachedRead) throw new Error('Model archives were fetched over the network again after reload.');
 
+  const correctionRead = page.getByRole('button', { name: /Protein: 8.*Tap to edit/ }).first();
+  const originalPrediction = (await correctionRead.innerText()).match(/[0-9.]+/)?.[0] ?? '';
+  await correctionRead.click();
   const correctionInput = page.getByLabel('Protein Value').first();
-  const originalPrediction = await correctionInput.inputValue();
   await correctionInput.fill('77.7');
+  await page.locator('.consumer-nutrition-row').filter({ has: correctionInput }).getByRole('button', { name: 'Done' }).click();
   await page.getByLabel(/I checked these values against the original package/).check();
   await page.getByLabel('Scan name').fill('Public beta verification');
   await page.getByRole('button', { name: /Save to My Scans/ }).click();
@@ -103,11 +109,11 @@ try {
   const backup = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'))[0];
   const jsonPrediction = backup.predictions.find(field => field.nutrient === 'protein');
   const jsonCorrection = backup.fields.find(field => field.nutrient === 'protein');
-  if (!jsonPrediction || !jsonCorrection || jsonCorrection.value !== 77.7 || String(jsonPrediction.value) !== originalPrediction) throw new Error('Exports did not preserve original and corrected values separately.');
+  if (!jsonPrediction || !jsonCorrection || jsonCorrection.value !== 77.7 || String(jsonPrediction.value) !== originalPrediction || !backup.corrections?.length || !backup.ocrPasses?.length || !backup.preprocessing) throw new Error('Exports did not preserve original values, provenance, and correction history separately.');
   if (/data:image\//.test(JSON.stringify(backup))) throw new Error('The saved scan contains an image payload.');
 
   await page.getByRole('button', { name: /Open scan/ }).click();
-  if (await page.getByLabel('Protein Value').first().inputValue() !== '77.7') throw new Error('Saved scan did not reopen with its corrected value.');
+  if (!(await page.getByRole('button', { name: /Protein: 77.7.*Tap to edit/ }).first().innerText()).includes('77.7')) throw new Error('Saved scan did not reopen with its corrected value.');
   await page.getByRole('button', { name: /Save to My Scans/ }).click();
   await page.getByRole('button', { name: /My Scans/ }).last().click();
   const savedRows = page.locator('.consumer-history-item');

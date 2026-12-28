@@ -2,7 +2,7 @@ import type { Field, OCRLine } from '../types';
 
 const aliases: Record<string, RegExp> = {
   energy: /energy|e[hm]ergy|calor(?:y|ies)/i,
-  total_carbohydrates: /total\s+carbohydrate|carbohydrate/i,
+  total_carbohydrates: /total\s+carbohydrates?|carbohydrates?/i,
   total_sugars: /total\s+sugars?|(?<!added )sugars?/i,
   added_sugars: /added\s+sugars?/i,
   total_fat: /total\s*fat|(?<!saturated )(?<!trans )fat/i,
@@ -82,18 +82,35 @@ export function parseNutrition(lines: OCRLine[]) {
       const suspectLabel = label.nutrient === 'energy' && /\be[hm]ergy\b/i.test(label.line.text);
       if (label.nutrient === 'energy' && !unit) unit = 'kcal';
       let basis = label.numeric ? basisOf(label.line.text) : 'not_detected';
+      let ambiguousColumn = false;
       if (!label.numeric && columnHeaders.length) {
-        const nearest = [...columnHeaders].sort((a, b) => Math.abs(a.x - cell.x) - Math.abs(b.x - cell.x))[0];
+        const rankedHeaders = [...columnHeaders].sort((a, b) => Math.abs(a.x - cell.x) - Math.abs(b.x - cell.x));
+        const nearest = rankedHeaders[0];
         if (Math.abs(nearest.x - cell.x) < Math.max(80, Math.abs(cell.x - label.x) * 0.65)) basis = nearest.basis;
+        if (rankedHeaders.length > 1) {
+          const firstDistance = Math.abs(rankedHeaders[0].x - cell.x);
+          const secondDistance = Math.abs(rankedHeaders[1].x - cell.x);
+          ambiguousColumn = secondDistance - firstDistance < Math.max(20, Math.min(50, firstDistance * 0.2));
+        }
       }
       const key = `${label.nutrient}|${basis}|${amount}|${unit}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const suspicious = /[.,]\d{4,}/.test(cell.match[1]);
+      const reviewReasons: string[] = [];
+      if (suspicious) reviewReasons.push('unusual_decimal_length');
+      if (suspiciousUnitGlyph) reviewReasons.push('possible_unit_glyph_confusion');
+      if (missingUnit) reviewReasons.push('missing_unit');
+      if (suspectLabel) reviewReasons.push('possible_nutrient_label_misread');
+      if (label.line.confidence < 0.85 || cell.line.confidence < 0.85) reviewReasons.push('low_ocr_confidence');
+      if (basis === 'not_detected') reviewReasons.push('basis_not_detected');
+      if (ambiguousColumn) reviewReasons.push('ambiguous_column_assignment');
       fields.push({ nutrient: label.nutrient, value: amount, unit, basis,
         source_text: `${label.line.text} | ${cell.line.text}`,
         confidence: Math.min(label.line.confidence, cell.line.confidence), status: 'ocr_extracted',
-        review_required: suspicious || suspiciousUnitGlyph || missingUnit || suspectLabel || label.line.confidence < 0.85 || cell.line.confidence < 0.85 || basis === 'not_detected' });
+        source_boxes: label.numeric ? [label.line.box] : [label.line.box, cell.line.box],
+        review_required: reviewReasons.length > 0, review_reasons: reviewReasons });
+      if (ambiguousColumn) warnings.push(`The value for ${label.nutrient} is close to more than one column heading; verify its serving basis.`);
       if (suspiciousUnitGlyph || missingUnit) warnings.push(`The unit for ${label.nutrient} is missing or may have been misread; inspect the original label (the OCR text was not corrected).`);
       if (suspectLabel) warnings.push(`The OCR label “${label.line.text}” may be a misread of energy; verify the source text and value.`);
     }
@@ -106,7 +123,7 @@ export function parseNutrition(lines: OCRLine[]) {
   for (const [key, duplicates] of nutrientBases) {
     if (duplicates.length < 2) continue;
     warnings.push(`Multiple ${key.split('|')[0].replaceAll('_', ' ')} values were detected for ${key.split('|')[1]}; verify the label columns.`);
-    for (const field of duplicates) field.review_required = true;
+    for (const field of duplicates) { field.review_required = true; field.review_reasons = [...new Set([...(field.review_reasons ?? []), 'duplicate_same_basis_values'])]; }
   }
   if (!located.length) {
     for (const line of lines) for (const [nutrient, alias] of Object.entries(aliases)) {
@@ -133,6 +150,36 @@ export function parseNutrition(lines: OCRLine[]) {
     serving_size_unit: serving?.[2].toLowerCase() ?? null,
     servings_per_package: count ? Number(count[1].replace(',', '.')) : null,
   } };
+}
+
+export function findNutritionTableRegion(lines: OCRLine[], imageWidth: number, imageHeight: number) {
+  const located = lines.map((line, index) => {
+    if (!line.box.length) return null;
+    const xs = line.box.map(point => Number(point[0]));
+    const ys = line.box.map(point => Number(point[1]));
+    return { line, index, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys), x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+  }).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  const nutrientLines = located.filter(item => Object.values(aliases).some(alias => aliasPattern(alias).test(item.line.text)));
+  if (!nutrientLines.length) return null;
+  const firstY = Math.min(...nutrientLines.map(item => item.y0));
+  const headers = located.filter(item => basisOf(item.line.text) !== 'not_detected' && item.y0 <= firstY && firstY - item.y1 < 320);
+  const related = new Map<number, typeof located[number]>();
+  for (const label of nutrientLines) {
+    related.set(label.index, label);
+    const height = Math.max(12, label.y1 - label.y0);
+    const tolerance = Math.max(12, Math.min(34, Math.round(height * 0.85)));
+    for (const cell of located) {
+      const numeric = cell.line.text.match(valuePattern);
+      if (numeric && Math.abs(cell.y - label.y) <= tolerance && cell.x > label.x + 8) related.set(cell.index, cell);
+    }
+  }
+  for (const header of headers) related.set(header.index, header);
+  const cells = [...related.values()];
+  const x0 = Math.max(0, Math.floor(Math.min(...cells.map(item => item.x0)) - Math.max(16, imageWidth * 0.025)));
+  const y0 = Math.max(0, Math.floor(Math.min(...cells.map(item => item.y0)) - Math.max(16, imageHeight * 0.025)));
+  const x1 = Math.min(imageWidth, Math.ceil(Math.max(...cells.map(item => item.x1)) + Math.max(16, imageWidth * 0.025)));
+  const y1 = Math.min(imageHeight, Math.ceil(Math.max(...cells.map(item => item.y1)) + Math.max(16, imageHeight * 0.025)));
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } : null;
 }
 
 const allergens: Record<string, RegExp> = {
@@ -166,6 +213,7 @@ export function normalizeNutrient(field: Field, targetBasis: string, servingSize
   const source = units[sourceUnit], destination = units[destinationUnit];
   if (sourceUnit !== destinationUnit && (!source || !destination || source.group !== destination.group))
     throw new Error(`Cannot convert ${field.unit} to ${destinationUnit}.`);
+  if (field.value == null) return { nutrient: field.nutrient, declared_value: null, unit: destinationUnit, declared_basis: field.basis, target_basis: targetBasis, status: 'missing', calculated: false, reason: 'The label value is missing; it is not zero.' };
   const declaredValue = field.value * (source && destination ? source.factor / destination.factor : 1);
   const result = { nutrient: field.nutrient, declared_value: declaredValue, unit: destinationUnit,
     declared_basis: field.basis, target_basis: targetBasis, status: field.basis === targetBasis ? 'declared' : 'calculated' };

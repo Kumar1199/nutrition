@@ -151,16 +151,28 @@
 .consumer-report-heading h2 { margin: 0; color: #293d30; font-size: 16px; }
 .consumer-report-heading p { margin: 3px 0 0; color: #77837b; font-size: 11px; }
 .consumer-review-pill { flex: none; padding: 5px 9px; border: 1px solid #eadfb9; border-radius: 99px; color: #776334; background: #fbf7e9; font-size: 10px; font-weight: 700; }
-.consumer-nutrition-table { overflow-x: auto; border: 1px solid #e4eae4; border-radius: 10px; }
-.consumer-nutrition-header, .consumer-nutrition-row { min-width: 690px; display: grid; grid-template-columns: minmax(135px, 1.1fr) minmax(78px, .55fr) minmax(125px, .85fr) minmax(55px, .4fr) minmax(83px, .6fr); align-items: center; gap: 9px; padding: 10px 12px; }
+.consumer-nutrition-table { overflow: hidden; border: 1px solid #e4eae4; border-radius: 10px; }
+.consumer-nutrition-header, .consumer-nutrition-row { min-width: 0; display: grid; grid-template-columns: minmax(105px, 1.2fr) minmax(100px, 1fr) minmax(105px, .95fr) minmax(72px, .6fr); align-items: center; gap: 8px; padding: 10px 12px; }
 .consumer-nutrition-header { color: #6a7c6f; background: #f5f8f5; font-size: 10px; font-weight: 700; }
-.consumer-nutrition-row { min-height: 57px; border-top: 1px solid #edf1ed; }
+.consumer-nutrition-row { min-height: 64px; border-top: 1px solid #edf1ed; }
 .consumer-nutrient-cell { min-width: 0; display: grid; gap: 2px; }
 .consumer-nutrient-cell strong { color: #2f4434; font-size: 12px; }
 .consumer-nutrient-cell small { color: #819087; font-size: 9px; }
-.consumer-value-input, .consumer-basis-select, .consumer-unit-input, .consumer-save-form input { width: 100%; min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid #dce5dc; border-radius: 8px; color: #2f4434; background: #fff; font-size: 12px; }
-.consumer-value-input { font-variant-numeric: tabular-nums; }
-.consumer-basis-select { padding-right: 22px; }
+.consumer-basis-cell, .consumer-basis-cell select { min-width: 0; width: 100%; color: #566b5c; font-size: 11px; }
+.consumer-basis-cell select, .consumer-value-editor input, .consumer-nutrient-cell select, .consumer-save-form input { min-width: 0; min-height: 44px; padding: 6px 8px; border: 1px solid #dce5dc; border-radius: 8px; color: #2f4434; background: #fff; font: inherit; font-size: 12px; }
+.consumer-basis-cell select, .consumer-value-editor input, .consumer-nutrient-cell select { width: 100%; }
+.consumer-value-cell { min-width: 0; display: grid; gap: 4px; }
+.consumer-value-read { width: 100%; min-height: 44px; padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 5px; border: 1px solid transparent; border-radius: 8px; color: #273d30; background: transparent; font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; }
+.consumer-value-read:hover, .consumer-value-read:focus-visible { border-color: #c9ddcf; background: #f4f8f4; }
+.consumer-value-read.needs-review { border-color: #e8d49c; color: #684d18; background: #fff8e6; }
+.consumer-value-editor { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 58px; gap: 5px; }
+.consumer-value-editor label { min-width: 0; }
+.consumer-alternative-reading { margin: 0; color: #785c27; font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.consumer-row-status { min-width: 0; display: grid; justify-items: start; gap: 3px; }
+.consumer-edit-toggle { min-width: 44px; min-height: 44px; padding: 4px 6px; border: 0; border-radius: 7px; color: #38664b; background: transparent; font: inherit; font-size: 11px; cursor: pointer; }
+.consumer-edit-toggle:hover, .consumer-edit-toggle:focus-visible { background: #edf5ef; }
+.consumer-retake-button, .consumer-restore-scan { margin-top: 12px; color: var(--forest) !important; border-color: #c8ddcf; background: #fff; }
+.consumer-add-row { margin-top: 12px; }
 .consumer-field-state { width: fit-content; padding: 4px 7px; border-radius: 7px; color: #5e7967; background: #eef5ef; font-size: 10px; line-height: 1.25; }
 .consumer-field-state.needs-review { color: #774e2f; background: #faf0dd; }
 .consumer-field-state.is-edited { color: #205d41; background: #e4f3e9; }
@@ -183,6 +195,43 @@
 .consumer-allergen-note { margin-top: 9px; padding: 11px; display: flex; gap: 9px; color: #665f43; background: #faf8ef; border-radius: 9px; }
 .consumer-allergen-note svg { flex: none; }
 .consumer-allergen-note p { margin: 0; font-size: 11px; line-height: 1.5; }
+.consumer-report-review { margin: 12px 0 17px; padding: 12px 13px; border-radius: 10px; color: #684f29; background: #fbf5e9; border: 1px solid #f0e2c5; }
+.consumer-report-review.is-reviewed { color: #2f6846; background: #edf6ef; border-color: #d9eadc; }
+.consumer-report-review p, .consumer-report-subsection > p { margin: 0; font-size: 12px; line-height: 1.6; }
+.consumer-report-subsection { margin-top: 19px; padding-top: 16px; border-top: 1px solid #e8eee9; }
+.consumer-report-subsection > h3 { margin: 0 0 10px; color: #365340; font-size: 15px; letter-spacing: -.015em; }
+.consumer-report-overview-list, .consumer-report-explainer-grid, .consumer-report-attention-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.consumer-report-overview-item, .consumer-report-explainer, .consumer-report-attention { min-width: 0; padding: 11px; border: 1px solid #e5ece6; border-radius: 10px; background: #fbfcfb; }
+.consumer-report-overview-item > div { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.consumer-report-overview-item strong, .consumer-report-explainer h4, .consumer-report-attention h4 { color: #344d3b; font-size: 12px; }
+.consumer-report-overview-item p { margin: 7px 0 0; color: #405347; font-size: 13px; font-weight: 650; }
+.consumer-report-overview-item small { display: block; margin-top: 6px; color: #85613c; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.consumer-report-status { flex: none; max-width: 55%; color: #427454; font-size: 9px; line-height: 1.4; text-align: right; }
+.consumer-report-status.needs-review { color: #946328; }
+.consumer-report-explainer h4, .consumer-report-attention h4 { margin: 0 0 6px; }
+.consumer-report-explainer p, .consumer-report-attention p { margin: 0 0 8px; color: #627166; font-size: 11px; line-height: 1.55; }
+.consumer-report-field-detail { display: block; margin-top: 4px; color: #43594a; font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.consumer-report-unavailable { color: #82683e; font-size: 11px; line-height: 1.5; }
+.consumer-serving-meta { display: flex; flex-wrap: wrap; gap: 7px 16px; margin-bottom: 10px; }
+.consumer-serving-meta p { margin: 0; color: #607166; font-size: 11px; line-height: 1.5; }
+.consumer-serving-meta p small { display: block; max-width: 440px; margin-top: 3px; color: #78847a; font-size: 9px; line-height: 1.45; overflow-wrap: anywhere; }
+.consumer-serving-table { overflow: hidden; border: 1px solid #e4ebe5; border-radius: 9px; }
+.consumer-serving-header, .consumer-serving-row { display: grid; grid-template-columns: minmax(110px, .85fr) repeat(3, minmax(0, 1fr)); gap: 8px; padding: 9px 10px; }
+.consumer-serving-header { color: #56715c; background: #f2f7f3; font-size: 10px; font-weight: 700; }
+.consumer-serving-row { border-top: 1px solid #e9efea; color: #44574a; font-size: 10px; }
+.consumer-serving-row > strong { align-self: center; font-size: 11px; }
+.consumer-serving-row > span { min-width: 0; }
+.consumer-serving-row > span:empty { color: #9b8970; }
+.consumer-report-caution { margin: 10px 0 0 !important; padding: 10px 11px; border-radius: 8px; color: #6d654a; background: #f8f7ef; font-size: 11px !important; }
+.consumer-category-label { display: block; margin: 10px 0 5px; color: #506c56; font-size: 11px; font-weight: 650; }
+.consumer-category-select { width: 100%; min-height: 44px; padding: 8px 11px; border: 1px solid #dce6dd; border-radius: 8px; color: #344d3b; background: #fff; font: inherit; }
+.consumer-category-select + p { margin-top: 9px; }
+.consumer-assessment-reasons { margin: 9px 0 0; padding-left: 20px; color: #786241; font-size: 11px; line-height: 1.55; }
+.consumer-report-sources { display: grid; gap: 8px; margin: 10px 0; padding-left: 19px; }
+.consumer-report-sources li { color: #49624e; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.consumer-report-sources a { color: #286b44; font-weight: 700; }
+.consumer-report-sources span { display: block; color: #78847a; font-size: 10px; }
+.consumer-report-subsection > small { display: block; color: #78847a; font-size: 10px; line-height: 1.5; }
 .consumer-evidence-panel { padding: 17px; }
 .consumer-evidence-top { display: flex; align-items: flex-start; gap: 9px; padding-bottom: 12px; border-bottom: 1px solid #edf1ed; color: #3b7751; }
 .consumer-evidence-top > div { flex: 1; }
@@ -272,7 +321,21 @@
   .consumer-insights-head { display: block; }
   .consumer-insights-head > p { max-width: none; margin-top: 7px; text-align: left; }
   .consumer-insight-row { grid-template-columns: minmax(115px, .8fr) 1.2fr; gap: 9px; }
+  .consumer-report-overview-list, .consumer-report-explainer-grid, .consumer-report-attention-grid { grid-template-columns: 1fr; }
+  .consumer-serving-header { display: none; }
+  .consumer-serving-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .consumer-serving-row > strong { grid-column: 1 / -1; }
+  .consumer-serving-row > span::before { content: attr(data-label); display: block; margin-bottom: 3px; color: #718078; font-size: 9px; font-weight: 700; }
+  .consumer-serving-row > span[data-label*="100"]:empty::after { content: attr(data-label); color: #9b8970; }
   .consumer-evidence-panel { padding: 15px; }
+  .consumer-nutrition-header { display: none; }
+  .consumer-nutrition-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 5px 8px; padding: 9px 10px; }
+  .consumer-nutrient-cell { grid-column: 1; grid-row: 1 / span 2; }
+  .consumer-value-cell { grid-column: 2; grid-row: 1; }
+  .consumer-basis-cell { grid-column: 2; grid-row: 2; }
+  .consumer-row-status { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; border-top: 1px solid #f0f3f0; }
+  .consumer-value-editor { grid-template-columns: minmax(0, 1fr) 54px; }
+  .consumer-value-read { padding-right: 5px; padding-left: 5px; font-size: 13px; }
   .consumer-history-heading { display: block; }
   .consumer-history-exports { margin: 0 0 10px; }
   .consumer-history-item { grid-template-columns: 54px minmax(0, 1fr); gap: 10px; padding: 12px; }
@@ -307,11 +370,6 @@
 
 .consumer-footer-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .consumer-footer-links button { min-height: 44px; border: 0; color: var(--forest); background: transparent; display: inline-flex; align-items: center; gap: 6px; font: inherit; cursor: pointer; }
-.consumer-manual-add { margin-top: 22px; padding: 16px; border: 1px solid var(--line); border-radius: 13px; background: #f8faf7; }
-.consumer-manual-add h3 { margin: 0 0 12px; font-size: 15px; }
-.consumer-manual-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: end; }
-.consumer-manual-fields label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; font-weight: 650; }
-.consumer-manual-fields input, .consumer-manual-fields select { min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: white; font: inherit; }
 .consumer-review-confirm { display: flex; align-items: flex-start; gap: 9px; color: var(--ink); line-height: 1.45; }
 .consumer-review-confirm input { margin-top: 3px; accent-color: var(--forest); }
 .consumer-info-page { max-width: 900px; }
@@ -328,6 +386,6 @@
 @media (max-width: 640px) {
   .consumer-footer-links { justify-content: flex-start; gap: 4px 10px; }
   .consumer-footer-links button { min-height: 44px; font-size: 12px; }
-  .consumer-info-cards, .consumer-manual-fields { grid-template-columns: 1fr; }
+  .consumer-info-cards { grid-template-columns: 1fr; }
   .consumer-info-footer { align-items: flex-start; flex-direction: column; }
 }
